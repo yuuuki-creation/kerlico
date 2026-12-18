@@ -133,6 +133,28 @@ bool Outbound::dispatch(Handoff flow, const std::vector<Rule>& rules,
     return false;
 }
 
+// The Default table from docs/project.md §2.3: prefer IPv4, fall back to the
+// v6 family only when the target has no IPv4. A target with no address at
+// all fails the flow. (WARP substitution for a missing native family is a
+// WARP-engine concern and arrives with that engine.)
+std::optional<Exit> Outbound::default_exit_for(const Destination& destination) {
+    // The destination may be a name; the baseline resolves it right here.
+    addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* result = nullptr;
+    bool has_v4 = false, has_v6 = false;
+    if (::getaddrinfo(destination.host.c_str(), nullptr, &hints, &result) == 0) {
+        for (addrinfo* item = result; item != nullptr; item = item->ai_next) {
+            has_v4 |= item->ai_family == AF_INET;
+            has_v6 |= item->ai_family == AF_INET6;
+        }
+        ::freeaddrinfo(result);
+    }
+    if (has_v4) return Exit::NativeV4;
+    if (has_v6) return Exit::NativeV6;
+    return std::nullopt;
+}
+
 Exit Outbound::choose_exit(const std::optional<std::string>& rule_host,
                            const std::vector<Rule>& rules, OutboundChoice node_default,
                            const Destination& destination,
@@ -179,7 +201,7 @@ Exit Outbound::choose_exit(const std::optional<std::string>& rule_host,
 
             switch (rule.choice) {
                 case OutboundChoice::Default:
-                    return Exit::NativeV4;  // resolved later by family logic
+                    return default_exit_for(destination).value_or(Exit::NativeV4);
                 case OutboundChoice::NativeV4: return Exit::NativeV4;
                 case OutboundChoice::NativeV6: return Exit::NativeV6;
                 case OutboundChoice::WarpV4: return Exit::WarpV4;
@@ -192,7 +214,8 @@ Exit Outbound::choose_exit(const std::optional<std::string>& rule_host,
     }
 
     switch (node_default) {
-        case OutboundChoice::Default: return Exit::NativeV4;
+        case OutboundChoice::Default:
+            return default_exit_for(destination).value_or(Exit::NativeV4);
         case OutboundChoice::NativeV4: return Exit::NativeV4;
         case OutboundChoice::NativeV6: return Exit::NativeV6;
         case OutboundChoice::WarpV4: return Exit::WarpV4;
@@ -273,6 +296,11 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
         counters.uplink[0]->fetch_add(sent);
         counters.uplink[1]->fetch_add(sent);
         counters.uplink[2]->fetch_add(sent);
+    }
+    // TCP half-close: the user side is done sending, so the target receives
+    // FIN. The down thread keeps relaying until the target closes too.
+    if (destination.transport == Transport::Tcp) {
+        ::shutdown(fd, SHUT_WR);
     }
     down_done.store(true);
     down.join();

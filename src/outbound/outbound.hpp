@@ -105,6 +105,9 @@ public:
                   Stats& stats, const std::optional<std::string>& node_landing_policy);
 
 private:
+    // Resolves an address family for a Default choice: any IPv4 → v4,
+    // IPv6-only → v6, none → failure. Landing keeps the name untouched.
+    static std::optional<Exit> default_exit_for(const Destination& destination);
     Exit choose_exit(const std::optional<std::string>& rule_host, const std::vector<Rule>& rules,
                      OutboundChoice node_default, const Destination& destination,
                      std::optional<std::string>& landing_name) const;
