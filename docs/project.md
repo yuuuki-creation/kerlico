@@ -364,6 +364,27 @@ gantt
 
 移植顺序按依赖复杂度从低到高：ss2022（加密对称、无 TLS）→ wg（独立引擎）→ openvpn → anytls → mieru → hy2 → vless（REALITY/Vision/XHTTP 最复杂）。
 
+### 6.1 移植保真原则
+
+每一种协议组合的**线格式、握手、凭据语义都以官方实现为准，不凭空猜**：
+
+| 协议 | 权威参考 |
+|---|---|
+| ss2022 | Shadowsocks 2022 规范（SIP003 白皮书系列）与 shadowsocks-rust 实现 |
+| socks5 | RFC 1928 / RFC 1929 |
+| vless | Xray-core（协议定义、REALITY、Vision、XHTTP 全部对齐 Xray 行为） |
+| anytls | anytls 官方仓库（enfein/anytls），ShadowTLS 对齐 shadow-tls |
+| mieru | enfein/mieru 官方 `docs/protocol.md` |
+| hy2 | apernet/hysteria 官方协议文档 |
+| wg | RFC 8436/WireGuard 白皮书，用户态引擎对齐 boringtun 语义 |
+| openvpn | OpenVPN 2.x TCP 载体与 control/data 帧格式 |
+
+实现要求：
+
+1. **字节级一致**：与官方客户端/服务端互通是验收标准，每个协议都要有对官方实现的互通测试。
+2. **简洁清晰**：一种行为一条路径；不写第二套拨号、第二套路由。
+3. **高性能**：数据面零拷贝或单次拷贝；每连接两线程（双向复制）为基准形态，热路径无锁（计数用原子，注册表只在启动时变更）。
+
 ## 7. 环境备忘（本机）
 
 - AppleClang 21.0.0、C++20 可用；无系统 OpenSSL/OpenBrew；`/tmp/kerlico-cmake` 提供 cmake 4.5.1（构建 BoringSSL 已验证通过）。
