@@ -16,6 +16,7 @@ function(kerlico_build_lsquic)
                     -DLIBSSL_LIB_ssl=${BSSL}/libssl.a
                     -DLIBSSL_LIB_crypto=${BSSL}/libcrypto.a
                     -DLSQUIC_LIBSSL=BORINGSSL
+                    -DLSQUIC_BIN=ON
                     -DCMAKE_C_FLAGS=-Wno-unused-command-line-argument
             WORKING_DIRECTORY "${LSQ_OUT}"
             RESULT_VARIABLE configured)
