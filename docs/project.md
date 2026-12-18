@@ -4,14 +4,18 @@
 
 > 分支约定：既有 Rust 实现已整体归档在分支 `archive/rust`（及更早的 `archive/unsupported-combinations`），`old` 分支永不参考。主分支从零开始 C++ 重写，以本文档为准。
 
+> **范围（2026-12-18 起）：只做服务端。** 客户端（本机 SOCKS5/HTTP 入口、TUN 设备、代理上游入口）不在本仓库范围内。协议的"客户端"代码只在一种情况下存在：作为服务端的**落地**（服务端以该协议的客户端身份去拨远端代理）。
+
 ## 1. 项目做什么
 
-Kerlico 是一个多协议代理平台，分客户端与服务端两个可执行程序：
+Kerlico 服务端是一个多协议代理服务端：
 
-- **客户端**：在本机打开 SOCKS5/HTTP 入口，把流量按配置经所选协议隧道发往远端；WireGuard/OpenVPN 走数据包隧道，其余协议走代理上游。
-- **服务端**：一个进程同时运行多个入站节点（相同或不同协议、不同端口与凭据），每个节点可以配置自己的分流规则与默认出口；统一出站模块负责拨号；支持多落地（多上游出口节点）与故障自动转移（不做负载均衡）；带 gRPC 管理 API（用户增删、流量统计）。
+- 一个进程同时运行多个入站节点（相同或不同协议、不同端口与凭据），每个节点可以配置自己的分流规则与默认出口；
+- 统一出站模块负责拨号；
+- 支持多落地（多上游出口节点）与故障自动转移（不做负载均衡）；
+- 带 gRPC 管理 API（用户增删、流量统计）。
 
-### 1.1 支持的协议组合（服务端入站 / 客户端 / 落地）
+### 1.1 支持的协议组合（服务端入站 / 落地）
 
 | # | 组合 | 说明 |
 |---|------|------|
@@ -36,20 +40,14 @@ Kerlico 是一个多协议代理平台，分客户端与服务端两个可执行
 
 ```mermaid
 flowchart TB
-    subgraph CLIENT["kerlico-client 进程"]
-        CLFE["本机前端<br/>SOCKS5 + HTTP 入口"]
-        CLREG["客户端协议注册表"]
-        CLWG["WireGuard / OpenVPN<br/>数据包隧道"]
-        CLUP["代理上游<br/>vless/anytls/hy2/ss2022/mieru/socks"]
-    end
-    subgraph SERVER["kerlico-server 进程"]
+    subgraph SERVER["kerlico-server 进程（唯一可执行程序）"]
         subgraph NODES["入站节点（可多个，同/异协议）"]
             N1["节点A vless:443<br/>rules/outbound"]
             N2["节点B socks5:1080<br/>rules/outbound"]
             N3["节点C hy2:8443<br/>rules/outbound"]
         end
         SCHED["调度线程<br/>轮询各节点就绪流"]
-        OUT["统一出站模块<br/>crates/outbound 等价物"]
+        OUT["统一出站模块<br/>src/outbound"]
         DNS["DNS 模块<br/>hosts/上游/监听"]
         FAKE["FakeDNS / 嗅探"]
         STATS["Stats 计数"]
@@ -61,15 +59,13 @@ flowchart TB
         end
         LAND["落地客户端池<br/>vless/anytls/socks/ss2022/mieru/hy2/wg"]
     end
-    USER["本机应用"] --> CLFE
-    CLFE --> CLREG --> CLUP --> NET1["公网"] --> NODES
-    CLREG --> CLWG --> NET1
+    PEER["远端代理客户端<br/>（外部任意实现）"] -->|"公网 协议握手"| NODES
     NODES --> SCHED --> OUT
     SCHED --> FAKE
     FAKE --> OUT
     OUT --> DNS
     OUT --> E1 & E2
-    E3 --> LAND --> NET1
+    E3 --> LAND --> NET1["公网<br/>上游落地节点"]
     OUT --> STATS
     API --> STATS
 ```
@@ -84,7 +80,7 @@ flowchart TB
 
 ```mermaid
 sequenceDiagram
-    participant C as 客户端
+    participant C as 外部代理客户端
     participant I as 入站节点
     participant S as 调度线程
     participant R as 路由(FakeDNS/嗅探/规则)
@@ -300,45 +296,30 @@ flowchart TB
 
 仅三个方法：`Users/Add`、`Users/Remove`、`Stats/Get`。手写 HTTP/2 + HPACK，不做 TLS；建议只监听 loopback。不能修改 landing/规则/DNS/节点。
 
-## 5. 客户端组件细节
-
-- 本机 SOCKS5（CONNECT + UDP ASSOCIATE，仅无认证）与 HTTP（普通 + CONNECT）入口，各协议上游在入口后面。
-- WireGuard：数据包平面 + 可选 TUN 入口；OpenVPN：TCP 载体 + TUN。
-- 代理协议上游实现 `Upstream`（open_stream / associate）；数据包隧道实现 `DataPlane`。
-
-```mermaid
-flowchart LR
-    APP["本机应用"] --> SOCKS5FE["SOCKS5 前端"] & HTTPFE["HTTP 前端"]
-    SOCKS5FE & HTTPFE --> UP["Upstream 抽象"]
-    UP --> VLESSC["vless"] & ANYC["anytls"] & HY2C["hy2"] & SSC["ss2022"] & MIERUC["mieru"] & SOCKSC["socks"]
-    APP --> TUN["TUN 设备"] --> DP["DataPlane"]
-    DP --> WGC["wireguard"] & OVPNC["openvpn"]
-```
-
-## 6. C++ 重写工程结构
+## 5. C++ 工程结构（只做服务端）
 
 ```mermaid
 flowchart TB
     subgraph TREE["CMake 工程"]
         ROOT["CMakeLists.txt (root)"] --> LIBCORE["libkerlico-core<br/>领域类型: Settings/Destination/Handoff/<br/>InboundStream/Traffic/OpenError"]
         ROOT --> LIBOUT["libkerlico-outbound<br/>唯一拨号: 原生/WARP/多落地<br/>failover/复制循环/UDP会话表"]
-        ROOT --> LIBPROTO["libkerlico-<proto>-shared/client/server<br/>每协议三件套, 同 Rust 布局"]
-        ROOT --> BINCLIENT["kerlico-client"]
-        ROOT --> BINSERVER["kerlico-server"]
+        ROOT --> LIBPROTO["libkerlico-<proto><br/>每协议: 入站 + 落地客户端"]
+        ROOT --> BINSERVER["kerlico-server（唯一可执行程序）"]
         ROOT --> LIBTLS["libkerlico-tls (基于 BoringSSL)"]
         ROOT --> LIBWG["libkerlico-wg (WireGuard 引擎+WARP)"]
     end
-    LIBCORE --> LIBOUT --> BINSERVER & BINCLIENT
-    LIBPROTO --> BINSERVER & BINCLIENT
+    LIBCORE --> LIBOUT --> BINSERVER
+    LIBPROTO --> BINSERVER
     LIBTLS --> LIBPROTO
     LIBWG --> BINSERVER
 ```
 
-- 模块边界与 Rust 版一致：协议不拨号、出站唯一、落地客户端仅由服务端链接。
+- 模块边界与 Rust 版一致：协议入站不拨号、出站唯一、落地客户端仅由服务端链接。
+- 不做客户端：没有本机 SOCKS5/HTTP 前端、没有 TUN 入口、没有 `kerlico-client` 可执行程序。连入本服务端的客户端由外部任意实现（官方 mita、Xray、sing-box 等）。
 - TLS 栈使用本机 cmake 独立构建的 BoringSSL（仓库内 vendored 源码）。
 - 构建系统 CMake ≥ 3.20，C++20，AppleClang 21 已验证可用。
 
-## 7. 当前重写路线（阶段划分）
+## 6. 当前重写路线（阶段划分）
 
 ```mermaid
 gantt
@@ -358,7 +339,7 @@ gantt
 
 移植顺序按依赖复杂度从低到高：ss2022（加密对称、无 TLS）→ wg（独立引擎）→ openvpn → anytls → mieru → hy2 → vless（REALITY/Vision/XHTTP 最复杂）。
 
-## 8. 环境备忘（本机）
+## 7. 环境备忘（本机）
 
 - AppleClang 21.0.0、C++20 可用；无系统 OpenSSL/OpenBrew；`/tmp/kerlico-cmake` 提供 cmake 4.5.1（构建 BoringSSL 已验证通过）。
 - BoringSSL 源码在 `vendor/rama-boring-sys/deps/boringssl`，CMake 直接构建成功（`-DBUILD_TESTING=OFF`）。

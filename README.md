@@ -1,6 +1,6 @@
 # Kerlico
 
-多协议代理平台，C++20 从零实现。总体设计、支持协议范围与架构见 [docs/project.md](docs/project.md)。
+多协议代理**服务端**，C++20 从零实现（2026-12 起只做服务端，客户端不在范围内）。总体设计、支持协议范围与架构见 [docs/project.md](docs/project.md)。连入本服务端的客户端由外部任意实现（官方 mita、Xray、sing-box 等）。
 
 ## 分支
 
