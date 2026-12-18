@@ -7,9 +7,7 @@ import json
 import os
 import pty
 from pathlib import Path
-import re
 import select
-import signal
 import socket
 import socketserver
 import ssl
@@ -63,7 +61,7 @@ def settings(root, role, transport):
     }
 
 
-def stock(args, root, role, transport, port, cert=None, host=SERVER, device=None, local_port=None):
+def stock(args, root, role, transport, port, cert=None, host=SERVER, device=None):
     cert = cert or role
     network = transport + ("6" if ":" in host else "")
     proto = f"{network}-{role}" if transport == "tcp" else network
@@ -76,8 +74,7 @@ def stock(args, root, role, transport, port, cert=None, host=SERVER, device=None
         return common + ["--local", host, "--port", str(port), "--server", NETWORK, "255.255.255.0",
                          "--topology", "subnet", "--dh", "none", "--remote-cert-tls", "client",
                          "--keepalive", "10", "60"]
-    bind = ["--nobind"] if local_port is None else ["--local", CLIENT, "--lport", str(local_port)]
-    return common + ["--client", "--remote", host, str(port), *bind, "--route-noexec",
+    return common + ["--client", "--remote", host, str(port), "--nobind", "--route-noexec",
                      "--remote-cert-tls", "server", "--connect-retry-max", "1"]
 
 
@@ -88,8 +85,6 @@ def kerlico(args, root, folder, role, transport, port, host=SERVER):
         setup["serverName"] = "localhost"
         fixtures.write_json(path, {"protocol": "openvpn", "peer": fixtures.authority(host, port), "settings": setup})
         return [args.client, "--tun", TUN, path]
-    if transport == "udp" and getattr(args, "udp_client_receive_buffer", None) is not None:
-        setup["udpClientReceiveBuffer"] = args.udp_client_receive_buffer
     der = ssl.PEM_cert_to_DER_cert((root / "client.pem").read_text())
     setup.update(subnet=f"{GATEWAY}/24", users=[{
         "email": "client", "address": TUN_CLIENT, "certificateSha256": hashlib.sha256(der).hexdigest(),
@@ -135,25 +130,11 @@ def interface_ready(*prefix, address=None):
                for item in info.get("addr_info", []))
 
 
-def udp_client_port(prefix):
-    # Allocate on the client's veth, which is only visible inside its namespace.
-    return int(command(*prefix, sys.executable, "-c",
-                       "import socket, sys; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
-                       "s.bind((sys.argv[1], 0)); print(s.getsockname()[1])", CLIENT))
-
-
-def udp_bound(prefix, port):
-    address = int.from_bytes(socket.inet_aton(CLIENT), sys.byteorder)
-    endpoint = f"{address:08X}:{port:04X}"
-    rows = command(*prefix, "cat", "/proc/net/udp").splitlines()[1:]
-    return any(row.split()[1] == endpoint for row in rows)
-
-
 def tunnel_absent(prefix):
     return all(link["ifname"] != TUN for link in json.loads(command(*prefix, "ip", "-j", "link")))
 
 
-def check_client(prefix, dialer, listener, origins, stock_client, local_port):
+def check_client(prefix, dialer, listener, origins, stock_client):
     def ready():
         listener.ensure_alive()
         if stock_client and "Initialization Sequence Completed" not in dialer.text():
@@ -171,11 +152,6 @@ def check_client(prefix, dialer, listener, origins, stock_client, local_port):
     listener.ensure_alive()
     fixtures.require((origins.tcp.count, origins.udp.count) == (tcp + 1, udp + 7),
                      "unexpected number of TCP connections or UDP packets at the origin")
-    if local_port is not None:
-        fixtures.require(udp_bound(prefix, local_port), "unexpected OpenVPN UDP source endpoint")
-        peer_ids = set(re.findall(r"PUSH_REPLY,[^\r\n]*\bpeer-id (\d+)\b", dialer.text()))
-        fixtures.require(len(peer_ids) == 1, "expected one negotiated OpenVPN peer-id")
-        return peer_ids.pop()
 
 
 def check_unregistered(prefix, bad, folder, listener, origins):
@@ -199,13 +175,12 @@ def run(args, root, origins, transport, stock_client):
     label = f"{'stock-client' if stock_client else 'stock-server'}-{transport}"
     folder = root / label
     folder.mkdir(mode=0o700)
-    kind = socket.SOCK_DGRAM if transport == "udp" else socket.SOCK_STREAM
+    kind = socket.SOCK_STREAM
     port, = fixtures.free_ports(1, kind, SERVER)
     prefix = ["ip", "netns", "exec", NS]
-    local_port = udp_client_port(prefix) if stock_client and transport == "udp" else None
     if stock_client:
         server = kerlico(args, root, folder, "server", transport, port)
-        client = stock(args, root, "client", transport, port, local_port=local_port)
+        client = stock(args, root, "client", transport, port)
     else:
         server = stock(args, root, "server", transport, port)
         client = kerlico(args, root, folder, "client", transport, port)
@@ -215,31 +190,13 @@ def run(args, root, origins, transport, stock_client):
         else:
             fixtures.wait_for(listener, lambda: interface_ready() and "Initialization Sequence Completed" in listener.text())
         with fixtures.managed(prefix + client, folder, "client") as dialer:
-            first = check_client(prefix, dialer, listener, origins, stock_client, local_port)
-            if local_port is not None:
-                # Crash just this test process without giving it a chance to send EXIT.
-                dialer.ensure_alive()
-                started = time.monotonic()
-                dialer.process.kill()
-                fixtures.require(dialer.process.wait(timeout=3) == -signal.SIGKILL,
-                                 "first client exited before the forced disconnect")
-        if local_port is not None:
-            fixtures.wait_for(listener, lambda: tunnel_absent(prefix) and not udp_bound(prefix, local_port),
-                              seconds=3)
-            with fixtures.managed(prefix + client, folder, "client-reconnect") as replacement:
-                second = check_client(prefix, replacement, listener, origins, stock_client, local_port)
-                elapsed = time.monotonic() - started
-                fixtures.require(first != second and elapsed < 20,
-                                 "same-port reconnect did not establish a fresh session in time")
+            check_client(prefix, dialer, listener, origins, stock_client)
         if stock_client:
             fixtures.wait_for(listener, lambda: tunnel_absent(prefix), seconds=3)
-            bad = stock(args, root, "client", transport, port, "other", local_port=local_port)
+            bad = stock(args, root, "client", transport, port, "other")
             check_unregistered(prefix, bad, folder, listener, origins)
         listener.ensure_alive()
     print(f"PASS {label}: TCP payload and FIN, UDP payload and source", flush=True)
-    if local_port is not None:
-        print(f"PASS {label} reconnect from {CLIENT}:{local_port}, peer-id {first} -> {second} "
-              f"in {elapsed:.3f}s", flush=True)
 
 
 @contextlib.contextmanager
@@ -285,8 +242,8 @@ def macos(args, root):
     payload = b"encrypted IPv4 datagram" * 8
     with fixtures.Fixtures() as origins:
         echo = origins.add(socketserver.UDPServer, address, fixtures.EchoUDP, "openvpn-udp")
-        for transport in ("tcp", "udp"):
-            kind = socket.SOCK_DGRAM if transport == "udp" else socket.SOCK_STREAM
+        for transport in ("tcp",):
+            kind = socket.SOCK_STREAM
             for stock_client in (True, False):
                 label = f"{'stock-client' if stock_client else 'stock-server'}-{transport}"
                 folder = root / label
@@ -351,12 +308,9 @@ def main():
     parser.add_argument("--server", type=Path)
     parser.add_argument("--openvpn", type=Path)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--udp-client-receive-buffer", type=int, help="rcvbuf byte count pushed by the Kerlico UDP server")
     parser.add_argument("--packet-probe", type=Path, help="ignored openvpn_packets test executable for macOS")
     parser.add_argument("--probe", nargs=2, type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.udp_client_receive_buffer is not None and not 0 <= args.udp_client_receive_buffer < 2**31:
-        parser.error("--udp-client-receive-buffer must be between 0 and 2147483647 bytes")
     if args.probe:
         probe(*args.probe)
         return
@@ -382,7 +336,7 @@ def main():
         identities(args.output)
         origins.tcp = origins.add(fixtures.ThreadedTCP, ORIGIN, fixtures.EchoTCP, "openvpn-tcp")
         origins.udp = origins.add(socketserver.UDPServer, ORIGIN, fixtures.EchoUDP, "openvpn-udp")
-        for transport in ("tcp", "udp"):
+        for transport in ("tcp",):
             for stock_client in (True, False):
                 run(args, args.output, origins, transport, stock_client)
 

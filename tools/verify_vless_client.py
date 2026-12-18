@@ -35,25 +35,14 @@ PATH = "/matrix"
 SHORT_ID = "12ab34cd"
 COMMANDS = {1: "tcp", 2: "udp", 3: "mux"}
 
-# Each row runs with both clients. `policy` gives, per client, whether a datagram to port 53 or
-# 443 sent after the association's first datagram gets an echo. Xray picks the carrier and the
-# UDP/443 rule from an association's first destination only; Kerlico decides per datagram.
+# Each row runs with both clients. Only RAW+REALITY+Vision and XHTTP+REALITY/H2 are retained.
+# `policy` gives, per client, whether a datagram to port 53 or 443 sent after the association's
+# first datagram gets an echo.
 ROWS = {
-    "raw-none": {"network": "raw", "security": "none", "tap": "udp-lanes",
-                 "policy": {"kerlico": {53: True, 443: True}, "xray": {53: True, 443: True}}},
-    "raw-tls": {"network": "raw", "security": "tls"},
     "raw-reality-vision": {"network": "raw", "security": "reality", "flow": "xtls-rprx-vision",
                            "policy": {"kerlico": {53: True, 443: False}, "xray": {53: True, 443: True}}},
-    "ws-tls": {"network": "ws", "security": "tls", "alpn": "http/1.1"},
-    "grpc-reality": {"network": "grpc", "security": "reality"},
-    "xhttp-tls-h2": {"network": "xhttp", "security": "tls", "alpn": "h2"},
-    "raw-none-mux": {"network": "raw", "security": "none", "mux": {"enabled": True}, "tap": "all-mux",
-                     "policy": {"kerlico": {53: True, 443: False}, "xray": {53: True, 443: True}}},
+    "xhttp-reality-h2": {"network": "xhttp", "security": "reality"},
 }
-
-# Carriers a UDP association opens in `raw-none`, by VLESS command. Kerlico gives 53 and 443 a
-# plain UDP link each; Xray carries every destination in the XUDP link of the first one.
-UDP_LANES = {"kerlico": {"mux": 1, "udp": 2}, "xray": {"mux": 1}}
 
 
 class Recorder(socketserver.BaseRequestHandler):
@@ -244,25 +233,13 @@ class Tap:
         self.cut()
 
 
-def xray_stream(row, keys, server, decoy=None):
-    stream = {"network": row["network"], "security": row["security"]}
-    alpn = [row["alpn"]] if row.get("alpn") else None
-    if row["security"] == "tls":
-        tls = ({"certificates": [{"certificateFile": keys.cert, "keyFile": keys.key}]} if server
-               else {"serverName": NAME, "pinnedPeerCertSha256": keys.pin})
-        if alpn:
-            tls["alpn"] = alpn
-        stream["tlsSettings"] = tls
-    elif row["security"] == "reality":
-        stream["realitySettings"] = (
-            {"target": f"127.0.0.1:{decoy.port}", "serverNames": [NAME], "privateKey": keys.private,
-             "shortIds": [SHORT_ID]} if server
-            else {"fingerprint": "chrome", "serverName": NAME, "password": keys.public, "shortId": SHORT_ID})
-    if row["network"] == "ws":
-        stream["wsSettings"] = {"path": PATH, "host": NAME}
-    elif row["network"] == "grpc":
-        stream["grpcSettings"] = {"serviceName": "matrix"}
-    elif row["network"] == "xhttp":
+def xray_stream(row, keys, server, decoy):
+    stream = {"network": row["network"], "security": "reality"}
+    stream["realitySettings"] = (
+        {"target": f"127.0.0.1:{decoy.port}", "serverNames": [NAME], "privateKey": keys.private,
+         "shortIds": [SHORT_ID]} if server
+        else {"fingerprint": "chrome", "serverName": NAME, "password": keys.public, "shortId": SHORT_ID})
+    if row["network"] == "xhttp":
         stream["xhttpSettings"] = {"path": PATH, "host": NAME, "mode": "auto"}
     return stream
 
@@ -280,7 +257,7 @@ def xray_client(row, keys, peer, socks, http, uuid):
     outbound = {"protocol": "vless",
                 "settings": {"address": "127.0.0.1", "port": peer, "id": uuid, "encryption": "none",
                              "flow": row.get("flow", "")},
-                "streamSettings": xray_stream(row, keys, False)}
+                "streamSettings": xray_stream(row, keys, False, None)}
     if row.get("mux"):
         outbound["mux"] = row["mux"]
     return {"log": {"loglevel": "info"},
@@ -292,33 +269,31 @@ def xray_client(row, keys, peer, socks, http, uuid):
 
 def kerlico_client(row, keys, peer, socks, http, uuid):
     settings = {"id": uuid, "encryption": "none", "flow": row.get("flow", ""),
-                "network": row["network"], "security": row["security"],
+                "network": row["network"], "security": "reality",
+                "serverName": NAME, "publicKey": keys.public, "shortId": SHORT_ID,
+                "fingerprint": "chrome",
                 "socks5Port": socks, "httpProxyPort": http,
                 "socks5ListenLAN": False, "httpProxyListenLAN": False}
-    if row.get("alpn"):
-        settings["alpn"] = row["alpn"]
-    if row["security"] == "tls":
-        settings.update(serverName=NAME, pinnedPeerCertSha256=keys.pin)
-    elif row["security"] == "reality":
-        settings.update(serverName=NAME, publicKey=keys.public, shortId=SHORT_ID, fingerprint="chrome")
-    if row["network"] in ("ws", "xhttp"):
-        settings.update(path=PATH, host=NAME)
     if row["network"] == "xhttp":
-        settings["mode"] = "auto"
-    if row["network"] == "grpc":
-        settings["serviceName"] = "matrix"
+        settings.update(path=PATH, host=NAME, mode="auto")
     if row.get("mux"):
         settings["mux"] = row["mux"]
     return {"protocol": "vless", "peer": f"127.0.0.1:{peer}", "settings": settings}
 
 
-def kerlico_server(port):
+def kerlico_server(row, keys, decoy, port):
+    settings = {"decryption": "none", "network": row["network"], "security": "reality",
+                "shortId": SHORT_ID, "privateKey": keys.private,
+                "target": f"127.0.0.1:{decoy.port}",
+                "users": [{"email": "test-user", "id": ID, "flow": row.get("flow", "")}]}
+    if row["network"] == "raw":
+        settings["flow"] = "xtls-rprx-vision"
+    else:
+        settings.update(path=PATH, host=NAME, mode="auto")
     return {"warp": {"secretKey": "invalid"},
             "dns": {"hosts": {"localhost": ["127.0.0.1", "::1"]}},
             "inbounds": [{"tag": "fixture", "protocol": "vless", "listen": "127.0.0.1", "port": port,
-                          "outbound": "default", "rules": [],
-                          "settings": {"decryption": "none", "network": "raw", "security": "none",
-                                       "users": [{"email": "test-user", "id": ID, "flow": ""}]}}]}
+                          "outbound": "default", "rules": [], "settings": settings}]}
 
 
 @contextlib.contextmanager
@@ -331,8 +306,7 @@ def server_process(args, folder, kind, row, keys, decoy, port):
             yield server
     else:
         path = folder / "kerlico-server.json"
-        mieru.write_json(path, kerlico_server(port))
-        mieru.write_json(folder / "warp.json", {"secretKey": "invalid"})
+        mieru.write_json(path, kerlico_server(row, keys, decoy, port))
         with mieru.managed([args.server_bin, str(path)], folder, "kerlico-server") as server:
             mieru.wait_for(server, lambda: "vless" in server.text().splitlines())
             yield server
@@ -424,10 +398,6 @@ def udp_check(socks, fixtures, row, kind, tap):
             else:
                 require(dropped(udp, bound, fixture, f"to-{port}".encode()), f"UDP/{port} 应被丢弃，却到达了目标")
         lanes = None
-        if tap and row.get("tap") == "udp-lanes":
-            lanes = dict(collections.Counter(tap.commands(since)))
-            expected_lanes = UDP_LANES[kind] if fixtures.fixed_udp_ports else {"mux": 1}
-            require(lanes == expected_lanes, f"UDP 关联的承载命令不符：{lanes}")
         control.close()
         time.sleep(0.3)
         before = fixtures.udp_count()
@@ -470,7 +440,7 @@ def wrong_id_check(args, folder, kind, row, keys, peer, fixtures):
 def row_case(args, folder, name, kind, fixtures):
     row = ROWS[name]
     keys = Keys(args.xray_bin, folder)
-    decoy = Decoy(keys) if row["security"] == "reality" else None
+    decoy = Decoy(keys)
     peer = mieru.free_ports(1)[0]
     tap = Tap(peer) if row.get("tap") else None
     record = {}
@@ -526,40 +496,36 @@ def reattach_commands(tap, since, boundary, expected):
 
 
 def reattach_case(args, folder, server_kind, client_kind, fixtures):
-    """GlobalID keeps the origin's view of the source port across carriers; a plain UDP link,
-    which has no GlobalID, shows the check would see a change."""
-    row = ROWS["raw-none"]
+    """The XUDP GlobalID keeps the origin's view of the source port across a carrier cut."""
+    row = ROWS["raw-reality-vision"]
     keys = Keys(args.xray_bin, folder)
+    decoy = Decoy(keys)
     peer = mieru.free_ports(1)[0]
     tap = Tap(peer)
     record = {}
     try:
-        with server_process(args, folder, server_kind, row, keys, None, peer), \
+        with server_process(args, folder, server_kind, row, keys, decoy, peer), \
                 client_process(args, folder, client_kind, row, keys, tap.port) as (client, socks, _http):
-            for label, fixture, same in (("xudp", fixtures.recorder, True), ("plain-udp", fixtures.udp53, False)):
-                if fixture is None:
-                    continue
-                since = tap.count()
-                control, udp, bound = associate(socks)
-                with contextlib.closing(control), contextlib.closing(udp):
-                    port = fixture.server_address[1]
-                    probe = f"{label}-before".encode() + os.urandom(16)
-                    exchange(udp, bound, "127.0.0.1", port, probe)
-                    before = recorded_port(fixture, probe)
-                    boundary = tap.cut()
-                    time.sleep(0.5)
-                    echoed = resend_until_echo(udp, bound, port, f"{label}-after".encode())
-                    after = recorded_port(fixture, echoed)
-                    commands, reconnected = reattach_commands(tap, since, boundary, "mux" if same else "udp")
-                    record[label] = {"commands": commands, "before": before, "after": after,
-                                     "commands_after": reconnected}
-                    if same:
-                        require(after == before, f"GlobalID 续接后源站看到的源端口从 {before} 变成 {after}")
-                    else:
-                        require(after != before, "独立 UDP 承载切断后源端口未变，这项检查无法区分续接")
+            since = tap.count()
+            control, udp, bound = associate(socks)
+            with contextlib.closing(control), contextlib.closing(udp):
+                fixture = fixtures.recorder
+                port = fixture.server_address[1]
+                probe = b"xudp-before" + os.urandom(16)
+                exchange(udp, bound, "127.0.0.1", port, probe)
+                before = recorded_port(fixture, probe)
+                boundary = tap.cut()
+                time.sleep(0.5)
+                echoed = resend_until_echo(udp, bound, port, b"xudp-after")
+                after = recorded_port(fixture, echoed)
+                require(after == before, f"GlobalID 续接后源站看到的源端口从 {before} 变成 {after}")
+                require(tap.count() > boundary, "裁断承载后客户端没有重新连接")
+                record["xudp"] = {"before": before, "after": after,
+                                  "carriers": tap.count() - since}
             client.ensure_alive()
     finally:
         tap.close()
+        decoy.close()
     return record
 
 

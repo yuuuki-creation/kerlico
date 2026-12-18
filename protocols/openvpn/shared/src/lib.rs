@@ -4,15 +4,10 @@ mod data;
 mod session;
 mod wire;
 
-pub use session::{client, server, server_with_udp_client_receive_buffer, Session, Tunnel};
-#[cfg(unix)]
-pub use wire::SocketWake;
+pub use session::{client, server, Session, Tunnel};
 #[cfg(target_os = "linux")]
 pub use wire::SocketRegistration;
-pub use wire::{
-    is_initial_reset, retry, Carrier, DatagramHeader, TcpCarrier, UdpCarrier, FRAME_BATCH, MAX_FRAME,
-    POLL,
-};
+pub use wire::{retry, Carrier, TcpCarrier, FRAME_BATCH, MAX_FRAME, POLL};
 
 use std::io;
 

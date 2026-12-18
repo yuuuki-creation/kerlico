@@ -1,23 +1,18 @@
 mod expr;
 
-use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{
-    check_udp_size, copy_packet, decode_bytes, invalid, malformed, retryable, send_packet, settings,
-    PacketIo, Range, Side, TcpPair, UDP_POLL, UDP_SIZE,
-};
+use super::{decode_bytes, invalid, malformed, settings, Range, Side, TcpPair};
 use expr::{Context, Expr, RawExpr, Sizes, Vars};
 
 const MAX_HEADER: usize = 1024 * 1024;
-const STATE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct Item {
@@ -238,189 +233,5 @@ impl TcpHeader {
             }
         }
         Ok(())
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct RawUdp {
-    mode: String,
-    client: Vec<RawItem>,
-    server: Vec<RawItem>,
-}
-
-#[derive(Clone)]
-pub(super) struct UdpHeader {
-    standalone: bool,
-    client: Arc<[Item]>,
-    server: Arc<[Item]>,
-    client_size: usize,
-    server_size: usize,
-}
-
-impl UdpHeader {
-    pub(super) fn parse(value: Value) -> io::Result<Self> {
-        let config: RawUdp = settings(value)?;
-        let standalone = match config.mode.as_str() {
-            "" | "prefix" => false,
-            "standalone" => true,
-            _ => return Err(invalid("invalid UDP header-custom mode")),
-        };
-        let build = |items: Vec<RawItem>| items.into_iter().map(|item| item.build(false)).collect::<io::Result<Arc<[_]>>>();
-        let client = build(config.client)?;
-        let server = build(config.server)?;
-        let mut sizes = Sizes::new();
-        let client_size = measure(&client, &mut sizes)?;
-        let server_size = measure(&server, &mut sizes)?;
-        check_udp_size(client_size)?;
-        check_udp_size(server_size)?;
-        Ok(Self { standalone, client, server, client_size, server_size })
-    }
-
-    pub(super) fn wrap(&self, inner: Arc<dyn PacketIo>, side: Side) -> Arc<dyn PacketIo> {
-        let (incoming, outgoing, read_size, write_size) = match side {
-            Side::Client => (self.server.clone(), self.client.clone(), self.server_size, self.client_size),
-            Side::Server => (self.client.clone(), self.server.clone(), self.client_size, self.server_size),
-        };
-        Arc::new(Packets {
-            inner, side, standalone: self.standalone, incoming, outgoing, read_size, write_size,
-            states: Mutex::new(States::default()),
-            receiver: Mutex::new(VecDeque::new()),
-        })
-    }
-}
-
-#[derive(Default)]
-struct States {
-    peers: HashMap<SocketAddr, (Instant, Vars)>,
-}
-
-impl States {
-    fn vars(&self, peer: SocketAddr) -> Option<Vars> {
-        self.peers.get(&peer).filter(|(expires, _)| *expires > Instant::now()).map(|(_, vars)| vars.clone())
-    }
-
-    fn remember(&mut self, peer: SocketAddr, vars: Vars) {
-        if self.peers.len() >= 4096 && !self.peers.contains_key(&peer) {
-            let now = Instant::now();
-            self.peers.retain(|_, (expires, _)| *expires > now);
-            if self.peers.len() >= 4096 {
-                return;
-            }
-        }
-        self.peers.insert(peer, (Instant::now() + STATE_TTL, vars));
-    }
-}
-
-struct Packets {
-    inner: Arc<dyn PacketIo>,
-    side: Side,
-    standalone: bool,
-    incoming: Arc<[Item]>,
-    outgoing: Arc<[Item]>,
-    read_size: usize,
-    write_size: usize,
-    states: Mutex<States>,
-    receiver: Mutex<VecDeque<(Vec<u8>, SocketAddr)>>,
-}
-
-impl Packets {
-    fn header(&self, peer: SocketAddr, vars: Vars) -> io::Result<(Vec<u8>, Vars)> {
-        let mut context = Context { vars, addrs: Some((self.inner.local_addr()?, peer)) };
-        let mut wire = Vec::with_capacity(self.write_size);
-        write_items(&self.outgoing, &mut wire, &mut context)?;
-        if wire.len() != self.write_size {
-            return Err(malformed("header-custom length changed"));
-        }
-        Ok((wire, context.vars))
-    }
-
-    fn match_header(&self, data: &[u8], vars: Vars) -> Option<Vars> {
-        let mut context = Context { vars, addrs: None };
-        let mut input = data.get(..self.read_size)?;
-        read_items(&self.incoming, &mut input, &mut context).ok()?;
-        input.is_empty().then_some(context.vars)
-    }
-
-    fn handshake(&self, peer: SocketAddr) -> io::Result<()> {
-        let mut queue = self.receiver.lock().expect("header-custom UDP receiver");
-        if self.states.lock().expect("header-custom UDP state").vars(peer).is_some() {
-            return Ok(());
-        }
-        let (request, vars) = self.header(peer, Vars::new())?;
-        send_packet(&*self.inner, request.len(), &request, peer)?;
-        let deadline = Instant::now() + STATE_TTL;
-        let mut buf = [0; UDP_SIZE];
-        while Instant::now() < deadline {
-            match self.inner.recv_from(&mut buf) {
-                Ok((len, source)) => {
-                    if source == peer && len == self.read_size {
-                        if let Some(captured) = self.match_header(&buf[..len], vars.clone()) {
-                            self.states.lock().expect("header-custom UDP state").remember(peer, captured);
-                            return Ok(());
-                        }
-                    }
-                    if queue.len() < 16 {
-                        queue.push_back((buf[..len].to_vec(), source));
-                    }
-                }
-                Err(error) if retryable(&error) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::ErrorKind::TimedOut.into())
-    }
-}
-
-impl PacketIo for Packets {
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut queue = self.receiver.lock().expect("header-custom UDP receiver");
-        if let Some((packet, peer)) = queue.pop_front() {
-            return Ok((copy_packet(out, &packet), peer));
-        }
-        let mut wire = [0; UDP_SIZE];
-        let deadline = Instant::now() + UDP_POLL;
-        while Instant::now() < deadline {
-            let (len, peer) = self.inner.recv_from(&mut wire)?;
-            let packet = &wire[..len];
-            if self.standalone {
-                if self.side == Side::Server && len == self.read_size {
-                    if let Some(vars) = self.match_header(packet, Vars::new()) {
-                        let (reply, _) = self.header(peer, vars)?;
-                        send_packet(&*self.inner, reply.len(), &reply, peer)?;
-                        continue;
-                    }
-                }
-                return Ok((copy_packet(out, packet), peer));
-            }
-            let mut states = self.states.lock().expect("header-custom UDP state");
-            let vars = states.vars(peer).unwrap_or_default();
-            if let Some(captured) = self.match_header(packet, vars) {
-                states.remember(peer, captured);
-                return Ok((copy_packet(out, &packet[self.read_size..]), peer));
-            }
-        }
-        Err(io::ErrorKind::WouldBlock.into())
-    }
-
-    fn send_to(&self, packet: &[u8], peer: SocketAddr) -> io::Result<usize> {
-        if self.standalone {
-            if self.side == Side::Client {
-                self.handshake(peer)?;
-            }
-            return self.inner.send_to(packet, peer);
-        }
-        check_udp_size(self.write_size + packet.len())?;
-        let mut states = self.states.lock().expect("header-custom UDP state");
-        let vars = states.vars(peer).unwrap_or_default();
-        let (mut wire, vars) = self.header(peer, vars)?;
-        wire.extend_from_slice(packet);
-        let sent = send_packet(&*self.inner, packet.len(), &wire, peer)?;
-        states.remember(peer, vars);
-        Ok(sent)
     }
 }

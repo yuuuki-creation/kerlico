@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use kerlico_anytls::session::{Flow, Inbound, Leg, Opened, Session, Stream};
 use kerlico_anytls::tls::{ServerTransport, HANDSHAKE_TIMEOUT};
-use kerlico_anytls::{jls, password_hash, rest, shadow, Scheme, SchemeCell};
+use kerlico_anytls::{password_hash, shadow, Scheme, SchemeCell};
 use kerlico_shared::runtime::{FallbackRate, Network, NetworkConnection, NetworkDial, NetworkRoute};
 use kerlico_shared::dispatch;
 use kerlico_shared::{
@@ -268,63 +268,7 @@ struct Node {
 
 enum Carrier {
     Tls(ServerTransport),
-    Jls { security: jls::Server, dest: Destination, rate: u64 },
     Shadow(ShadowServer),
-    Rest(RestServer),
-}
-
-struct RestServer {
-    config: rest::Config,
-    peer: PeerAddr,
-    network: Arc<dyn Network>,
-    rate: u64,
-}
-
-#[derive(Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-struct RestConfig {
-    enable: bool,
-    dest: String,
-    password: String,
-    min_record_len: usize,
-    restls_script: String,
-    rate_limit: u64,
-    proxy: String,
-}
-
-impl RestConfig {
-    fn carrier(self, settings: &Settings) -> Result<Carrier, OpenError> {
-        if !self.proxy.is_empty() && !self.proxy.eq_ignore_ascii_case("direct") {
-            return Err(OpenError::Settings);
-        }
-        let peer = PeerAddr::parse(&self.dest).or_else(|_| {
-            let dest = self.dest.trim_start_matches('[').trim_end_matches(']');
-            if dest.parse::<std::net::Ipv6Addr>().is_ok() {
-                PeerAddr::parse(&format!("[{dest}]:443"))
-            } else {
-                PeerAddr::parse(&format!("{dest}:443"))
-            }
-        }).map_err(|_| OpenError::Settings)?;
-        let config = rest::Config::new(&self.password, &self.restls_script, self.min_record_len)
-            .map_err(|_| OpenError::Settings)?;
-        Ok(Carrier::Rest(RestServer {
-            config, peer, network: settings.runtime().ok_or(OpenError::Settings)?.network.clone(), rate: self.rate_limit,
-        }))
-    }
-}
-
-impl RestServer {
-    fn accept(&self, mut tcp: TcpStream, ready: &Mutex<dispatch::Sender<Ready>>) -> io::Result<Option<kerlico_anytls::tls::Established>> {
-        let hello = shadow::record(&mut tcp)?;
-        if !self.config.candidate(&hello) {
-            let dest = Destination::new(self.peer.host(), self.peer.port(), Transport::Tcp)
-                .map_err(|_| io::ErrorKind::InvalidInput)?;
-            send_fallback(ready, dest, tcp, hello, self.rate)?;
-            return Ok(None);
-        }
-        let target = connect_handshake(&*self.network, &self.peer)?;
-        rest::accept(tcp, target, &hello, &self.config, |client, target| self.network.relay_connected_tcp(client, target, self.rate))
-    }
 }
 
 fn connect_handshake(network: &dyn Network, peer: &PeerAddr) -> io::Result<TcpStream> {
@@ -451,75 +395,26 @@ impl ShadowServer {
     }
 }
 
-#[derive(Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-struct JlsConfig {
-    enable: bool,
-    users: Vec<JlsUser>,
-    sni: String,
-    dest: String,
-    alpn: Option<Vec<String>>,
-    proxy: String,
-    rate_limit: u64,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JlsUser {
-    username: String,
-    password: String,
-}
-
-impl JlsConfig {
-    fn carrier(self) -> Result<Carrier, OpenError> {
-        if !self.proxy.is_empty() {
-            // Kerlico's node rules pick the exit for fallbacks.
-            return Err(OpenError::Settings);
-        }
-        let peer = PeerAddr::parse(&self.dest).map_err(|_| OpenError::Settings)?;
-        let sni = if self.sni.is_empty() { peer.host() } else { &self.sni };
-        let dest = Destination::new(peer.host(), peer.port(), Transport::Tcp).map_err(|_| OpenError::Settings)?;
-        let key = rcgen::generate_simple_self_signed(vec![sni.to_owned()]).map_err(|_| OpenError::Settings)?;
-        let users: Vec<_> = self.users.iter().map(|user| (user.username.as_str(), user.password.as_str())).collect();
-        let security = jls::Server::new(sni, &users, self.alpn.as_deref(), key.cert.der().clone(),
-            key.key_pair.serialize_der().try_into().map_err(|_| OpenError::Settings)?)
-            .map_err(|_| OpenError::Settings)?;
-        Ok(Carrier::Jls { security, dest, rate: self.rate_limit })
-    }
-}
-
 /// Node settings are mihomo's listener fields: `certificate` and `private-key` (PEM or a file),
-/// optional `padding-scheme` and client authentication policy.
+/// optional `padding-scheme` and client authentication policy, or a ShadowTLS carrier.
 fn node(settings: &Settings) -> Result<Node, OpenError> {
     for key in settings.keys() {
-        if !matches!(key, "certificate" | "private-key" | "padding-scheme" | "allow-insecure" | "client-auth-type" | "client-auth-cert" | "ech-key" | "jls-config" | "shadow-tls" | "res-tls") {
+        if !matches!(key, "certificate" | "private-key" | "padding-scheme" | "client-auth-type" | "client-auth-cert" | "ech-key" | "shadow-tls") {
             return Err(OpenError::Settings);
         }
     }
-    let allow_insecure = match settings.optional_text("allow-insecure")? {
-        None | Some("false") => false,
-        Some("true") => true,
-        _ => return Err(OpenError::Settings),
-    };
     let certificate = settings.optional_text("certificate")?.filter(|value| !value.is_empty());
     let private_key = settings.optional_text("private-key")?.filter(|value| !value.is_empty());
     let client_auth = settings.optional_text("client-auth-type")?.unwrap_or_default();
     let client_ca = settings.optional_text("client-auth-cert")?.filter(|value| !value.is_empty());
     let ech = settings.optional_text("ech-key")?.filter(|value| !value.is_empty());
-    let jls = settings.optional_text("jls-config")?.map(serde_json::from_str::<JlsConfig>)
-        .transpose().map_err(|_| OpenError::Settings)?.filter(|config| config.enable);
     let shadow = settings.optional_text("shadow-tls")?.map(serde_json::from_str::<ShadowConfig>)
         .transpose().map_err(|_| OpenError::Settings)?.filter(|config| config.enable);
-    let rest = settings.optional_text("res-tls")?.map(serde_json::from_str::<RestConfig>)
-        .transpose().map_err(|_| OpenError::Settings)?.filter(|config| config.enable);
     let tls_settings = !client_auth.is_empty() || client_ca.is_some() || ech.is_some();
-    let carrier = match (certificate, private_key, jls, shadow, rest) {
-        (Some(cert), Some(key), None, None, None) => Carrier::Tls(ServerTransport::new(cert, key, client_auth, client_ca, ech)
+    let carrier = match (certificate, private_key, shadow) {
+        (Some(cert), Some(key), None) => Carrier::Tls(ServerTransport::new(cert, key, client_auth, client_ca, ech)
             .map_err(|_| OpenError::Settings)?),
-        (None, None, None, None, None) if allow_insecure && !tls_settings => Carrier::Tls(ServerTransport::Plain),
-        (None, None, Some(jls), None, None) if !tls_settings => jls.carrier()?,
-        (None, None, None, Some(shadow), None) if !tls_settings => shadow.carrier(settings)?,
-        (None, None, None, None, Some(rest)) if !tls_settings => rest.carrier(settings)?,
+        (None, None, Some(shadow)) if !tls_settings => shadow.carrier(settings)?,
         _ => return Err(OpenError::Settings),
     };
     let scheme = match settings.optional_text("padding-scheme")? {
@@ -595,16 +490,6 @@ fn serve(tcp: TcpStream, config: &Carrier, padding: SchemeCell, inbound: Arc<dyn
             Some(link) => link,
             None => return Ok(()),
         },
-        Carrier::Rest(rest) => match rest.accept(tcp, ready)? {
-            Some(link) => link,
-            None => return Ok(()),
-        },
-        Carrier::Jls { security, dest, rate } => match security.accept(tcp)? {
-            jls::Accepted::Authenticated(link) => link,
-            jls::Accepted::Fallback(tcp, prefix) => {
-                return send_fallback(ready, dest.clone(), tcp, prefix, *rate);
-            }
-        }
     };
     Session::serve_detached(link, padding, inbound, close)
 }
@@ -730,20 +615,21 @@ mod tests {
         assert!(node(&settings).is_err());
         settings.insert_text("padding-scheme", "stop=2\n1=10-20");
         assert!(node(&settings).is_ok());
-        settings.insert_text("allow-insecure", "true");
-        assert!(matches!(node(&settings).unwrap().carrier.as_ref(), Carrier::Tls(ServerTransport::Kernel(_))));
-        settings.insert_text("allow-insecure", "false");
         settings.insert_text("shadow-tls", "{\"enable\":true}");
         assert!(node(&settings).is_err());
     }
 
     #[test]
-    fn plaintext_must_be_explicit_and_cannot_disable_a_tls_auth_policy() {
+    fn plaintext_and_removed_carriers_are_refused() {
         let mut settings = Settings::default();
         assert!(node(&settings).is_err());
         settings.insert_text("allow-insecure", "true");
-        assert!(matches!(node(&settings).unwrap().carrier.as_ref(), Carrier::Tls(ServerTransport::Plain)));
-        settings.insert_text("client-auth-type", "require-any");
+        assert!(node(&settings).is_err());
+        let mut settings = Settings::default();
+        settings.insert_text("jls-config", "{\"enable\":true}");
+        assert!(node(&settings).is_err());
+        let mut settings = Settings::default();
+        settings.insert_text("res-tls", "{\"enable\":true}");
         assert!(node(&settings).is_err());
     }
 }

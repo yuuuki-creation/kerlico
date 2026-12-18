@@ -2,7 +2,7 @@
 
 线协议以 [Hysteria 2 规范](https://hy2.app/docs/developers/Protocol/) 为准。用 [官方 v2.14.0](https://github.com/HyNetworks/hysteria/releases/tag/app/v2.14.0) 作双向互通对端。
 
-`protocols/hy2/shared` 持有 HTTP/3 认证字段、QUIC varint、TCP 请求和响应、UDP 数据报及分片。VLESS 的 `network: hysteria` 使用同一套认证和流类型，流上的请求是 VLESS，UDP 仍由 VLESS 承载。独立 Hy2 则用 TCP 请求里的地址或每个 UDP 数据报的地址决定目标。
+`protocols/hy2/shared` 持有 HTTP/3 认证字段、QUIC varint、TCP 请求和响应、UDP 数据报及分片，并用 TCP 请求里的地址或每个 UDP 数据报的地址决定目标。
 
 TCP 流有数据或发送窗口可用时直接读取或提交。暂时无法读写时，Quinn 唤醒原来的读写线程继续同一次操作。同步读写的期限由各自的等待线程计时，取消仍可结束等待。同步 TCP 入站和落地每次写入都向出站报告 Quinn 实际接收的字节数，写超时后只重试未提交的部分。QUIC 网络收发、握手和连接定时器仍由 Tokio 驱动。
 

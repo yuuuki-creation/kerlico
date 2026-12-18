@@ -119,23 +119,16 @@ def measure_after_warmup(command, pid, folder, timeout):
 
 def run(args, prefix, kind, binary, folder, transport, direction, payload, rate):
     folder.mkdir(mode=0o700, parents=True)
-    record_network = transport == "udp" or payload == "udp" or args.tcp_state
-    style = socket.SOCK_DGRAM if transport == "udp" else socket.SOCK_STREAM
-    port, = ovpn.fixtures.free_ports(1, style, ovpn.SERVER)
+    record_network = payload == "udp" or args.tcp_state
+    port, = ovpn.fixtures.free_ports(1, socket.SOCK_STREAM, ovpn.SERVER)
     origin, = ovpn.fixtures.free_ports(1, socket.SOCK_STREAM, ovpn.ORIGIN)
-    stock_args = ["--tun-mtu", "1400", "--mssfix", "0", "--verb", "3"]
-    if transport == "tcp":
-        stock_args += ["--socket-flags", "TCP_NODELAY"]
+    stock_args = ["--tun-mtu", "1400", "--mssfix", "0", "--verb", "3", "--socket-flags", "TCP_NODELAY"]
     client_variant = kind == "kerlico-client"
     stock_server = binary is None or client_variant
     if stock_server:
         server = ovpn.stock(args, args.output, "server", transport, port) + stock_args
-        if transport == "udp" and getattr(args, "udp_client_receive_buffer", None):
-            server += ["--push", f"rcvbuf {args.udp_client_receive_buffer}"]
-        if transport == "udp" and getattr(args, "stock_udp_receive_buffer", None):
-            server += ["--rcvbuf", str(args.stock_udp_receive_buffer)]
     else:
-        settings = argparse.Namespace(server=binary, udp_client_receive_buffer=getattr(args, "udp_client_receive_buffer", None))
+        settings = argparse.Namespace(server=binary)
         server = ovpn.kerlico(settings, args.output, folder, "server", transport, port)
     client = (ovpn.kerlico(argparse.Namespace(client=binary), args.output, folder, "client", transport, port)
               if client_variant else ovpn.stock(args, args.output, "client", transport, port) + stock_args)
@@ -291,7 +284,8 @@ def main():
     parser.add_argument("--openvpn", required=True, type=Path)
     parser.add_argument("--iperf", default="iperf3", help="path to the iperf3 executable")
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--carrier", choices=["tcp", "udp"], nargs="+", default=["udp", "tcp"])
+    parser.add_argument("--carrier", choices=["tcp"], nargs="+", default=["tcp"],
+                        help="outer carrier (TCP only)")
     parser.add_argument("--direction", choices=["upload", "download"], nargs="+",
                         default=["upload", "download"])
     parser.add_argument("--payload", choices=["tcp", "udp"], nargs="+", default=["tcp"])
@@ -311,18 +305,11 @@ def main():
     parser.add_argument("--streams", type=int, default=1, help="split a TCP target over this many iperf3 streams")
     parser.add_argument("--tun-tx-queue", type=int, help="transmit queue length in packets for benchmark TUN devices")
     parser.add_argument("--udp-application-buffer", type=int, help="iperf UDP socket buffer request in bytes on both load endpoints")
-    parser.add_argument("--udp-client-receive-buffer", type=int, help="rcvbuf byte count pushed by each UDP server to the common client")
-    parser.add_argument("--stock-udp-receive-buffer", type=int,
-                        help="stock UDP server rcvbuf request, for matching the Kerlico listener")
     parser.add_argument("--udp-pacing-us", type=int, default=1000,
                         help="iperf3 UDP pacing interval in microseconds (historical series: 1000)")
     parser.add_argument("--profile", action="store_true", help="sample all selected server CPUs with perf")
     parser.add_argument("--gro", action="store_true", help="enable GRO on both test veth endpoints")
     args = parser.parse_args()
-    if args.udp_client_receive_buffer is not None and not 0 <= args.udp_client_receive_buffer < 2**31:
-        parser.error("--udp-client-receive-buffer must be between 0 and 2147483647 bytes")
-    if args.stock_udp_receive_buffer is not None and not 0 < args.stock_udp_receive_buffer < 2**31:
-        parser.error("--stock-udp-receive-buffer must be between 1 and 2147483647 bytes")
     if args.tun_tx_queue is not None and args.tun_tx_queue <= 0:
         parser.error("--tun-tx-queue must be positive")
     if args.udp_application_buffer is not None and args.udp_application_buffer <= 0:
@@ -361,8 +348,6 @@ def main():
         "udp_pacing_us": args.udp_pacing_us,
         "udp_application_buffer": args.udp_application_buffer,
         "tun_tx_queue": args.tun_tx_queue,
-        "udp_client_receive_buffer": args.udp_client_receive_buffer,
-        "stock_udp_receive_buffer": args.stock_udp_receive_buffer,
         "socket_state_sampling":args.tcp_state,
         "veth_gro": args.gro,
         "servers": {name: {"path": str(binary), "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}

@@ -1,11 +1,8 @@
 use std::{io, sync::Arc, time::Duration};
 
-use kerlico_openvpn::{Carrier, Session, TcpCarrier, UdpCarrier};
-use kerlico_outbound::{connect_system_tcp, lookup_system_addresses};
-use kerlico_shared::runtime::NetworkConnection;
-use kerlico_shared::{
-    ClientEntry, DataPlane, OpenError, Packet, PeerAddr, PlaneFault, Settings, Transport,
-};
+use kerlico_openvpn::{Carrier, Session, TcpCarrier};
+use kerlico_outbound::connect_system_tcp;
+use kerlico_shared::{ClientEntry, DataPlane, OpenError, Packet, PeerAddr, PlaneFault, Settings};
 
 #[cfg(unix)]
 pub const CLIENT: ClientEntry = ClientEntry::TunnelWithTun(connect, run_tun);
@@ -34,36 +31,14 @@ fn open(peer: &PeerAddr, settings: &Settings) -> Result<Session, OpenError> {
     )
     .map_err(|_| OpenError::Settings)?;
     let server_name = settings.optional_text("serverName")?.unwrap_or(peer.host());
-    let carrier: Box<dyn Carrier> = match settings.optional_text("transport")?.unwrap_or("udp") {
-        "tcp" => Box::new(
-            connect_system_tcp(peer.host(), peer.port(), CONNECT_TIMEOUT)
-                .and_then(TcpCarrier::new)
-                .map_err(|_| OpenError::Transport)?,
-        ),
-        "udp" => {
-            let addresses = lookup_system_addresses(peer.host(), peer.port())
-                .map_err(|_| OpenError::Transport)?;
-            let socket = addresses
-                .into_iter()
-                .find_map(|address| {
-                    match kerlico_outbound::connect_system_peer(
-                        address,
-                        Transport::Udp,
-                        CONNECT_TIMEOUT,
-                    )
-                    .ok()?
-                    {
-                        NetworkConnection::Udp(socket) => Some(socket),
-                        _ => None,
-                    }
-                })
-                .ok_or(OpenError::Transport)?;
-            #[cfg(target_os = "linux")]
-            kerlico_shared::grow_udp_carrier_receive_buffer(&socket);
-            Box::new(UdpCarrier::new(socket).map_err(|_| OpenError::Transport)?)
-        }
-        _ => return Err(OpenError::Settings),
-    };
+    if !matches!(settings.optional_text("transport")?, None | Some("tcp")) {
+        return Err(OpenError::Settings);
+    }
+    let carrier: Box<dyn Carrier> = Box::new(
+        connect_system_tcp(peer.host(), peer.port(), CONNECT_TIMEOUT)
+            .and_then(TcpCarrier::new)
+            .map_err(|_| OpenError::Transport)?,
+    );
     kerlico_openvpn::client(carrier, Arc::new(tls), server_name).map_err(|error| {
         eprintln!("OpenVPN: {error}");
         OpenError::Transport
@@ -80,7 +55,6 @@ impl OpenvpnPlane {
         let session = self.0.as_mut().ok_or(PlaneFault::Closed)?;
         let result = operation(session).map_err(fault);
         if matches!(result, Err(PlaneFault::Closed)) {
-            // A UDP socket may still accept writes after EXIT or expiry.
             self.0 = None;
         }
         result
@@ -101,8 +75,8 @@ impl DataPlane for OpenvpnPlane {
 fn fault(error: io::Error) -> PlaneFault {
     match error.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => PlaneFault::Again,
-        // Carriers translate a normal receive timeout to Ok(None). A timeout
-        // propagated by Session is a session or control retry deadline.
+        // The carrier translates a normal receive timeout to Ok(None). A timeout
+        // propagated by Session is a session deadline.
         io::ErrorKind::TimedOut
         | io::ErrorKind::UnexpectedEof
         | io::ErrorKind::ConnectionAborted
@@ -171,7 +145,6 @@ mod tests {
     }
 
     impl Carrier for Queue {
-        fn datagrams(&self) -> bool { true }
         fn ipv6(&self) -> bool { false }
         fn send(&mut self, frame: &[u8]) -> io::Result<()> {
             if self.stall.swap(false, Ordering::AcqRel) {
@@ -261,4 +234,21 @@ mod tests {
         assert_eq!(f.plane.recv(), Ok(packet(24)));
         Ok(())
     }
+    #[test]
+    fn only_the_tcp_carrier_is_accepted() {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = identity.cert.pem();
+        let key = identity.key_pair.serialize_pem();
+        let peer = PeerAddr::parse("127.0.0.1:1194").unwrap();
+        let mut settings = Settings::default();
+        settings.insert_text("ca", &cert);
+        settings.insert_text("certificate", &cert);
+        settings.insert_text("privateKey", &key);
+        settings.insert_text("transport", "udp");
+        assert!(matches!(open(&peer, &settings), Err(OpenError::Settings)));
+        settings.insert_text("transport", "tcp");
+        settings.insert_text("udpClientReceiveBuffer", "1");
+        assert!(matches!(open(&peer, &settings), Err(OpenError::Settings)));
+    }
+
 }

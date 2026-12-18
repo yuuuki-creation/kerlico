@@ -240,7 +240,6 @@ impl ClientTls {
 }
 
 pub enum ServerTransport {
-    Plain,
     Kernel(Arc<ServerConfig>),
     Library(Arc<AdvancedTlsServerConfig>),
 }
@@ -273,7 +272,6 @@ impl ServerTransport {
 
     pub fn accept(&self, tcp: TcpStream) -> io::Result<Established> {
         match self {
-            Self::Plain => Ok(Established::plaintext(tcp)),
             Self::Kernel(config) => accept(tcp, Arc::clone(config)),
             Self::Library(config) => {
                 let (read, write) = advanced::accept_advanced_tls_over(

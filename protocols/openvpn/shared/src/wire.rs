@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, UdpSocket};
+use std::net::TcpStream;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::{collections::HashMap, net::SocketAddr, time::Instant};
@@ -47,9 +47,6 @@ pub trait Carrier: Send {
     fn receive_ready(&mut self) -> io::Result<Option<Vec<u8>>> {
         Ok(None)
     }
-    /// The UDP client acknowledged this server's random reset challenge.
-    fn confirm_reset(&mut self) {}
-    fn datagrams(&self) -> bool;
     fn ipv6(&self) -> bool;
 }
 
@@ -436,6 +433,7 @@ fn epoll_wait(registration: &SocketRegistration, millis: libc::c_int) -> io::Res
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use std::net::UdpSocket;
     use std::os::fd::AsFd;
 
     #[test]
@@ -658,10 +656,6 @@ mod tcp_output_tests {
 }
 
 impl Carrier for TcpCarrier {
-    fn datagrams(&self) -> bool {
-        false
-    }
-
     fn ipv6(&self) -> bool {
         self.socket.peer_addr().is_ok_and(|addr| addr.is_ipv6())
     }
@@ -714,76 +708,9 @@ pub fn retry(error: &io::Error) -> bool {
     )
 }
 
-pub struct UdpCarrier(UdpSocket);
-
-impl UdpCarrier {
-    pub fn new(socket: UdpSocket) -> io::Result<Self> {
-        socket.set_read_timeout(Some(POLL))?;
-        socket.set_write_timeout(Some(POLL))?;
-        Ok(Self(socket))
-    }
-}
-
-impl Carrier for UdpCarrier {
-    fn datagrams(&self) -> bool {
-        true
-    }
-
-    fn ipv6(&self) -> bool {
-        self.0.peer_addr().is_ok_and(|addr| addr.is_ipv6())
-    }
-
-    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
-        match self.0.send(frame) {
-            Ok(n) if n == frame.len() => Ok(()),
-            Ok(_) => Err(io::ErrorKind::WriteZero.into()),
-            Err(error) if retry(&error) => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn receive(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let mut frame = [0; MAX_FRAME + 1];
-        match self.0.recv(&mut frame) {
-            Ok(n) if n <= MAX_FRAME => Ok(Some(frame[..n].to_vec())),
-            Ok(_) => Ok(None),
-            Err(error) if retry(&error) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-pub fn is_initial_reset(frame: &[u8]) -> bool {
-    matches!(DatagramHeader::parse(frame), Some(DatagramHeader::Reset(_)))
-}
-
-/// Unauthenticated routing hints for a UDP listener. The selected session
-/// still validates the control channel or authenticates the data packet.
-pub enum DatagramHeader {
-    Reset([u8; 8]),
-    Control([u8; 8]),
-    Data(u32),
-}
-
-impl DatagramHeader {
-    pub fn parse(frame: &[u8]) -> Option<Self> {
-        if frame.first() == Some(&(DATA << 3)) {
-            let header = u32::from_be_bytes(*frame.first_chunk()?);
-            return Some(Self::Data(header & 0xff_ffff));
-        }
-        let record = Control::parse(frame)?;
-        if record.opcode == CLIENT_RESET && record.sequence == Some(0) && record.remote.is_none() {
-            Some(Self::Reset(record.session))
-        } else {
-            Some(Self::Control(record.session))
-        }
-    }
-}
-
 pub(crate) struct Control<'a> {
     pub opcode: u8,
     pub session: SessionId,
-    pub acknowledgements: &'a [u8],
     pub remote: Option<SessionId>,
     pub sequence: Option<u32>,
     pub payload: &'a [u8],
@@ -801,7 +728,7 @@ impl<'a> Control<'a> {
         if count > 8 {
             return None;
         }
-        let (acknowledgements, bytes) = bytes.split_at_checked(usize::from(count) * 4)?;
+        let (_, bytes) = bytes.split_at_checked(usize::from(count) * 4)?;
         let (remote, bytes) = if count == 0 {
             (None, bytes)
         } else {
@@ -820,7 +747,6 @@ impl<'a> Control<'a> {
         Some(Self {
             opcode,
             session: *session,
-            acknowledgements,
             remote,
             sequence,
             payload,

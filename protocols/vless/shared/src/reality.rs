@@ -2,13 +2,20 @@
 //!
 //! Authentication binds the session ID to the complete ClientHello handshake message.
 
-use crate::encrypt::checked_x25519;
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use std::io::{self, Read};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub(crate) fn checked_x25519(
+    secret: &x25519_dalek::StaticSecret,
+    public: &x25519_dalek::PublicKey,
+) -> Option<[u8; 32]> {
+    let shared = secret.diffie_hellman(public);
+    shared.was_contributory().then(|| shared.to_bytes())
+}
 
 pub fn auth_key(shared: &[u8], random: &[u8; 32]) -> [u8; 32] {
     let mut key = [0u8; 32];

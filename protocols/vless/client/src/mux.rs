@@ -57,9 +57,8 @@ enum Udp443 {
 }
 
 impl Policy {
-    /// `None` when Mux is off. XDrive always uses Mux and refuses the values that bypass it,
-    /// as Xray's config check does.
-    pub(crate) fn parse(settings: &Settings, xdrive: bool) -> Result<Option<Self>, OpenError> {
+    /// `None` when Mux is off.
+    pub(crate) fn parse(settings: &Settings) -> Result<Option<Self>, OpenError> {
         let text = settings.optional_text("mux")?.unwrap_or("false");
         let value: serde_json::Value = serde_json::from_str(text).map_err(|_| OpenError::Settings)?;
         let (enabled, concurrency, xudp, udp443) = match &value {
@@ -95,12 +94,6 @@ impl Policy {
                 _ => return Err(OpenError::Settings),
             },
         };
-        if xdrive {
-            if policy.concurrency.is_none() || policy.xudp == XudpPool::Bypass || policy.udp443 == Udp443::Skip {
-                return Err(OpenError::Settings);
-            }
-            return Ok(Some(policy));
-        }
         Ok(enabled.then_some(policy))
     }
 }

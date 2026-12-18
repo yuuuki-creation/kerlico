@@ -7,6 +7,9 @@ use std::{
     time::Duration,
 };
 
+const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
+const CHROME_HINT: &str = "\"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\", \"Not A Brand\";v=\"99\"";
+
 #[derive(Clone, Debug)]
 pub struct RealitySpiderConfig {
     pub path: String,
@@ -203,7 +206,7 @@ fn fetch<W: Write + Send + 'static>(
         referer.strip_prefix(&prefix).unwrap_or("/").to_string()
     };
     let headers = vec![
-        ("user-agent", crate::raw_http::CHROME_UA), ("sec-ch-ua", crate::raw_http::CHROME_HINT),
+        ("user-agent", CHROME_UA), ("sec-ch-ua", CHROME_HINT),
         ("sec-ch-ua-mobile", "?0"), ("sec-ch-ua-platform", "\"Windows\""), ("dnt", "1"),
         ("accept-language", "en-US,en;q=0.9"), ("accept-encoding", "gzip"), ("cache-control", "max-age=0"), ("upgrade-insecure-requests", "1"),
         ("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"),

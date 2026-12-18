@@ -1,11 +1,13 @@
-//! One XHTTP session can have separate HTTP/2 or HTTP/3 download and upload streams.
+//! One XHTTP session can have separate HTTP/2 download and upload streams.
 //! Neither closing it nor timing out a read may interrupt another session.
 
 use std::io::{self, Read};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use super::{H2Stream, Link};
+use kerlico_vless::H2Stream;
+
+use super::Link;
 
 #[derive(Default)]
 struct State {
@@ -79,17 +81,11 @@ pub(super) struct Tracked<S = H2Stream<Link>> {
     pub(super) control: Arc<Control>,
 }
 
-pub(super) type H3 = Tracked<kerlico_vless::H3Stream>;
-
 pub(super) trait Cancel: Send + Sync {
     fn cancel(&self);
 }
 
 impl Cancel for Tracked {
-    fn cancel(&self) { self.stream.cancel(); }
-}
-
-impl Cancel for H3 {
     fn cancel(&self) { self.stream.cancel(); }
 }
 
@@ -113,26 +109,11 @@ impl Tracked {
     }
 }
 
-impl H3 {
-    pub(super) fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.read_timeout()? {
-            Some(wait) => self.stream.read_for(buf, wait),
-            None => self.stream.read(buf),
-        }
-    }
-}
-
 // The stream-up response is consumed independently of application reads.
 // Periodically check whether the upload owner still exists.
 pub(super) struct Drain<S>(pub(super) Arc<Tracked<S>>);
 
 impl Read for Drain<H2Stream<Link>> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.stream.read_for(buf, Duration::from_millis(200))
-    }
-}
-
-impl Read for Drain<kerlico_vless::H3Stream> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.stream.read_for(buf, Duration::from_millis(200))
     }

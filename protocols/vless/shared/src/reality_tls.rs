@@ -14,9 +14,8 @@ use rcgen::{CertificateParams, CustomExtension, KeyPair, RemoteKeyPair};
 use ring::aead::{self, Aad, LessSafeKey, UnboundKey};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
-use crate::encrypt::checked_x25519;
 use crate::reality::{
-    alpn_protocols, auth_key, authenticate_hello, b64, client_alpn, client_kem,
+    alpn_protocols, auth_key, authenticate_hello, b64, checked_x25519, client_alpn, client_kem,
     client_suites, read_plain_handshake, u24, ClientKem, RealityPolicy,
 };
 

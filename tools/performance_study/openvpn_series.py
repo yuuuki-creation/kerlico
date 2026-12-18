@@ -19,7 +19,7 @@ def main():
     p.add_argument("--seconds", type=int, default=20)
     p.add_argument("--warmup", type=int, default=3)
     args = p.parse_args()
-    axes = itertools.product(("tcp", "udp"), ("tcp", "udp"), ("upload", "download"), (20, 50, 100, 200, 500, 1000))
+    axes = itertools.product(("tcp",), ("tcp", "udp"), ("upload", "download"), (20, 50, 100, 200, 500, 1000))
     for carrier, payload, direction, rate in axes:
         case = args.output / f"{carrier}-{payload}-{direction}-{rate}"
         if (case / "completed.json").exists():

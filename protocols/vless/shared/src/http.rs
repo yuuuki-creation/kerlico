@@ -2417,10 +2417,6 @@ impl<W: Write + Send + 'static> H2Conn<W> {
 }
 
 impl<W: Write + Send + 'static> H2Stream<W> {
-    pub(crate) fn mark_grpc(&mut self) {
-        self.grpc = true;
-    }
-
     /// Interrupt only this stream's waiters. Other streams keep their windows
     /// and the connection continues to process control frames.
     pub fn cancel(&self) {
@@ -2443,15 +2439,6 @@ impl<W: Write + Send + 'static> H2Stream<W> {
 
     pub fn wait_response_for(&self, timeout: Duration) -> io::Result<()> {
         self.shared.drive_for(Waiter::Reader(self.id), Some(timeout), |state| state.status(self.id))
-    }
-
-    /// Writes `head` and then `body` as one run of bytes; returns how many of them were taken.
-    pub(crate) fn write_parts_for(&self, head: &[u8], body: &[u8], timeout: Duration) -> io::Result<usize> {
-        self.shared.write_parts(self.id, head, body, false, Some(timeout))
-    }
-
-    pub(crate) fn write_for(&self, buf: &[u8], timeout: Duration) -> io::Result<usize> {
-        self.shared.write(self.id, buf, false, Some(timeout))
     }
 
     pub fn header(&self, name: &str) -> Option<String> {

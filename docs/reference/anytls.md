@@ -8,7 +8,7 @@
 
 ## 层次
 
-一条连接依次是 TCP、传输安全层、认证、会话帧。普通 TLS 支持 TLS 1.3 和 TLS 1.2，显式配置的明文监听省略安全层。会话里有多条流。每条流先写目标地址，之后是 TCP 字节，或者是 UDP over TCP 的报文。
+一条连接依次是 TCP、传输安全层、认证、会话帧。传输安全层是普通 TLS 或 ShadowTLS（v1/v2/v3）；普通 TLS 支持 TLS 1.3 和 TLS 1.2。会话里有多条流。每条流先写目标地址，之后是 TCP 字节，或者是 UDP over TCP 的报文。
 
 ## 认证
 
@@ -72,7 +72,7 @@ Kerlico 服务端拆开 UoT 报文，为每个新目标交出一个 UDP `Handoff
 
 普通 TLS 服务端按本端套件顺序选择双方都支持的算法，在 TLS 1.3 中优先选择 `TLS_AES_128_GCM_SHA256`。仍接受只提供 AES-256-GCM 或 ChaCha20-Poly1305 的对端；TLS 1.2 沿用原有套件列表和顺序，客户端的 ClientHello 套件顺序不变。此 TLS 1.3 优先级与固定 anytls-go v0.0.13 服务端在测试机上的实际协商一致。性能比较必须记录实际协商的套件，不能把不同 AES 密钥长度造成的成本全部归因于协议实现。
 
-客户端配置了浏览器指纹、ECH 或单独的校验名称，或者服务端配置了 ECH 密钥时，用 [共享 TLS 引擎](crates.md) 的 BoringSSL 实现。收发仍走同一套 AnyTLS 会话帧、流调度和排队逻辑；共享引擎负责 TLS 记录与控制消息。AnyTLS 不依赖 VLESS crate，也不引入 QUIC。ECH 必须成功协商 TLS 1.3，拒绝时不退回明文 SNI。
+客户端配置了浏览器指纹、ECH 或单独的校验名称，或者服务端配置了 ECH 密钥时，用 [共享 TLS 引擎](crates.md) 的 BoringSSL 实现。ShadowTLS 客户端的握手也使用共享 TLS 引擎。收发仍走同一套 AnyTLS 会话帧、流调度和排队逻辑；共享引擎负责 TLS 记录与控制消息。AnyTLS 不依赖 VLESS crate，也不引入 QUIC。ECH 必须成功协商 TLS 1.3，拒绝时不退回明文 SNI。
 
 根证书默认用 `webpki-roots`；mihomo 用系统证书加它自带的 CA 包。客户端不做会话恢复。服务端不提供 ALPN，和 mihomo 的监听器一样。
 
@@ -80,15 +80,13 @@ Kerlico 服务端拆开 UoT 报文，为每个新目标交出一个 UDP `Handoff
 
 节点 `settings` 接受 mihomo 监听器的 `certificate` 和 `private-key`（PEM 文本或文件路径），以及可选 `padding-scheme` 和 `ech-key`（mihomo 的 `ECH KEYS` PEM 文本或文件路径）。`client-auth-type` 取 `request`、`require-any`、`verify-if-given` 或 `require-and-verify`。前两种只检查客户端对证书私钥的持有，后两种还要求以 `client-auth-cert` 配置的 CA 验证证书链。只配 CA 时按 `require-and-verify`。TLS 客户端证书验证之后仍要检查 AnyTLS 密码。
 
-没有配置证书和其他安全层时，必须显式设置 `allow-insecure: true` 才允许明文监听。该模式直接读写 AnyTLS 认证和会话帧，不提供传输加密。证书和私钥同时配置时仍使用 TLS。明文和以下三种载体不使用普通 TLS 的 ECH 和客户端证书选项。一个节点至多启用一种载体。
+节点必须同时配置 `certificate` 和 `private-key`，或者配置 `shadow-tls` 作为唯一载体。普通 TLS 与 `shadow-tls` 不能同时配置；`shadow-tls` 不能和普通 TLS 的客户端证书或 ECH 选项同时出现。节点 `settings` 只接受 `certificate`、`private-key`、`padding-scheme`、`client-auth-type`、`client-auth-cert`、`ech-key` 和 `shadow-tls`；`allow-insecure`、`res-tls`、`jls-config` 等明文或旧载体设置都拒绝。
 
 | 载体 | 节点 `settings` |
 | --- | --- |
 | ShadowTLS | `shadow-tls` 写 `enable: true`、`version`（1、2、3）、`handshake: {"dest":"host:port"}`。v2 用 `password`，v3 用 `users: [{"name":"…","password":"…"}]`。v2 和 v3 可以按 SNI 指定 `handshake-for-server-name`；v3 接受 `strict-mode` 和 `wildcard-sni`（`off`、`authed` 或 `all`）。 |
-| RestLS | `res-tls` 写 `enable: true`、`dest`、`password`，可加 `restls-script`、`min-record-len` 和 `rate-limit`。`dest` 省略端口时取 443；支持目标实际协商的 TLS 1.2 和 TLS 1.3，并支持两版握手续接。 |
-| JLS | `jls-config` 写 `enable: true`、`dest: "host:port"`、`users: [{"username":"…","password":"…"}]`，可加 `sni`、`alpn`、`rate-limit`。默认 SNI 是 `dest` 的主机名。握手用临时证书，成功还需校验 AnyTLS 密码。 |
 
-ShadowTLS 和 RestLS 的握手目标通过运行时向出站模块请求原生 TCP 载体。打开握手目标前就识别为回落时，把已读握手字节和目标交给节点的出口规则；已经和目标交换字节后，则在原连接上继续双向转发，不再拨一次。ShadowTLS v2 在切换前认证失败、v3 严格模式遇到非 TLS 1.3 目标时，也保留原连接。RestLS 的 `rate-limit` 作用于回落转发，单位为比特每秒，0 表示不限。
+ShadowTLS 的握手目标通过运行时向出站模块请求原生 TCP 载体。打开握手目标前就识别为回落时，把已读握手字节和目标交给节点的出口规则；已经和目标交换字节后，则在原连接上继续双向转发，不再拨一次。ShadowTLS v2 在切换前认证失败、v3 严格模式遇到非 TLS 1.3 目标时，也保留原连接。
 
 交给节点出口的原生 TCP 回落连接支持半关闭。出口结束下行时，服务端向客户端发送 TCP FIN，仍接收上传。已经建立的 AnyTLS 复用流继续按上表处理 FIN，不能用它通知目标仅有上传结束。
 
@@ -110,15 +108,13 @@ ShadowTLS 和 RestLS 的握手目标通过运行时向出站模块请求原生 T
 | `certificate`、`private-key` | 同时填写，用于 TLS 客户端认证。支持 PEM 文本或文件路径。 |
 | `ech-opts` | `enable` 为真时启用。可提供 Base64 `config`；未提供时查 HTTPS 记录，查询名称默认是 SNI，可用 `query-server-name` 覆盖。服务端落地使用其配置的 DNS，独立客户端使用系统 DNS 配置。 |
 | `shadow-tls-opts` | 对象 `{"version": 3, "password": "…"}`，版本 0 或省略按 v2。v1 只用于 TLS 1.2 的握手目标。 |
-| `restls-opts` | 对象 `{"version-hint":"tls13","password":"…"}`。`version-hint` 可设为 `tls12`，需与目标实际协商的版本匹配；也可提供 `restls-script`。 |
-| `jls-opts` | 对象 `{"username":"…","password":"…"}`。可配 `client-fingerprint`。 |
 | `udp` | 缺省 `false`，和 mihomo 一样，为假时本机 SOCKS5 的 UDP ASSOCIATE 失败。 |
 | `client-metadata` | settings 里 `client` 的值，缺省空。 |
 | `idle-session-check-interval`、`idle-session-timeout` | 秒。不大于 5 时当作 30，和 mihomo 相同。 |
 | `min-idle-session` | 清理时保留的空闲会话数。 |
 | `disable-reuse` | 流结束后关闭会话，不放回空闲池。 |
 
-三种载体选项互斥。其余键拒绝，含 mihomo 的通用拨号字段。
+其余键拒绝，含 mihomo 的通用拨号字段。
 
 会话池和 mihomo 的 `session.Client` 一样：一个会话同时只给一条流用。开流时取最新的空闲会话，没有就新建；流结束（任一端关闭）时，会话还活着就放回空闲池并记下时间。每过 `idle-session-check-interval` 清理一次：从最新的空闲会话往旧的数，没超时的算活跃，超时的在活跃数不足 `min-idle-session` 时保留并重新计时，其余关闭。`close` 关闭全部会话。
 
@@ -126,7 +122,7 @@ ShadowTLS 和 RestLS 的握手目标通过运行时向出站模块请求原生 T
 
 ## 数据路径
 
-普通 TLS 记录和明文会话使用共享的 Tokio 执行器。忙碌 TCP 流的转发任务直接取走整个接收状态，原地解密、解析，并借出属于它的多段载荷；消费完成或任务退出时归还状态。借出前可以继续读取当前已经就绪的数据，仍受 512 KiB 和 64 段上限约束，不等待后续数据凑批次。借用期间没有第二个任务读取或移动这块存储。其他流的数据使用原有有界队列；队列背压时保留已经认证的记录剩余位置，恢复后不重复解密。空闲任务只处理握手、无读者的会话和控制消息。没有开始读取的流不阻止空闲任务工作。
+普通 TLS 记录和 ShadowTLS 明文记录会话使用共享的 Tokio 执行器。忙碌 TCP 流的转发任务直接取走整个接收状态，原地解密、解析，并借出属于它的多段载荷；消费完成或任务退出时归还状态。借出前可以继续读取当前已经就绪的数据，仍受 512 KiB 和 64 段上限约束，不等待后续数据凑批次。借用期间没有第二个任务读取或移动这块存储。其他流的数据使用原有有界队列；队列背压时保留已经认证的记录剩余位置，恢复后不重复解密。空闲任务只处理握手、无读者的会话和控制消息。没有开始读取的流不阻止空闲任务工作。
 
 原生 TCP 出口一次向量读取最多填充两个 PSH 载荷区，每帧最多 65,535 字节。两段明文之间为第二个 PSH 帧头预留空间。提交时补齐 PSH 帧头，按协商的记录格式分段，由会话发送密钥直接将明文加密到连续的套接字发送缓冲。TLS 1.3 的内部内容类型与明文在同一次 AEAD 操作中认证。每条流复用明文存储，密文存储随实际批次大小增长，在套接字收下后回收。普通异步写入也填充这些区域并使用同一封装接口。如果会话没有排队的记录或等待者，当前流直接把这批密文写到套接字，整批写完就归还缓冲。部分写入时记录已写偏移，将剩余密文交给有序队列。已有控制记录、KeyUpdate 或其他流等待写入时，继续按队列顺序发送。等待应用批次完成的写任务推进自己的批次，辅助任务只发送控制记录并通知应用写者套接字可写。调用者取消已经封装的写入时，有限的密文批次仍按序排空后再发送该流的 FIN，不能从 TLS 序列中删除一段而破坏其他流。
 
@@ -185,7 +181,7 @@ mihomo 在隧道开始运行之前就打开监听，这段时间里到达的流�
 
 补上 TLS 兼容项后在 perf-01 复验：共享、客户端、服务端单元测试分别通过 21、5、1 项，端到端 7 项，mihomo 互通 13 项。新增的两项 mihomo 对照分别验证两个方向的 ECH；Kerlico 当客户端时同时用 Chrome 指纹。标准 rustls 对端验证了 TLS 1.2 的 AES-GCM、ChaCha20-Poly1305 和客户端证书校验。DNS 测试验证了 ECH 查询名称和缓存，并分别验证了独立客户端和服务端落地在 UDP 应答截断后向同一上游用 TCP 重试。WireGuard 客户端与 OpenVPN 服务端的裁剪构建及依赖隔离再次通过。
 
-2026-11-16 在 perf-01 复验：端到端 9/9，固定版本 mihomo 的互通和续接回归合计 19/19。明文用例检查启用后的载荷往返和错误密码拒绝；ShadowTLS v1、v2、v3、RestLS TLS 1.2、RestLS TLS 1.3 和 JLS 都在两个方向传输载荷。JLS 也检查 Chrome 指纹和初始认证失败时的回落。续接用例由握手目标分别确认 TLS 1.2、TLS 1.3 的第一次完整握手和第二次恢复握手。
+2026-11-16 在 perf-01 复验：固定版本 mihomo 的互通和续接回归覆盖 ShadowTLS v1、v2、v3 在两个方向传输载荷；续接用例由握手目标确认第一次完整握手和第二次恢复握手。
 
 性能用 `crates/server/tests/anytls_perf.rs`：`PERF_STREAMS` 条持久流各自写 32 KiB 再读回，另有一条每 10 ms 往返 64 字节的探测流。字节数是写出加读回，CPU 是 `/proc` 里 utime 加 stime。`PERF_RECORD_DIR` 让同一窗口里对两个隧道进程跑 `perf record` 和主要系统调用的 `perf stat`；做了剖析的窗口不当测量用。
 

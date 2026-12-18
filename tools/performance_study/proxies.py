@@ -148,22 +148,11 @@ def anytls_pair(paths, root, variant, ks, kc):
     s = root / "server.json"
     c = root / "client.json"
     options = {"password": PASSWORD, "sni": "localhost", "skip-cert-verify": True, "udp": True}
-    client_host, client_port = SERVER, paths.port
     if variant.startswith("shadowtls"):
         version = int(variant[-1])
         transport = {"shadow-tls": {"enable": True, "version": version, "password": PASSWORD,
             "users": [{"name":"outer-user","password":PASSWORD}], "handshake":{"dest":f"127.0.0.1:{paths.aux}"}}}
         options["shadow-tls-opts"] = {"version":version, "password":PASSWORD}
-    elif variant.startswith("restls"):
-        transport = {"res-tls": {"enable":True,"dest":f"127.0.0.1:{paths.aux}", "password":PASSWORD}}
-        options["restls-opts"] = {"version-hint":"tls"+variant[-2:], "password":PASSWORD}
-    elif variant == "jls":
-        user = {"username":"outer-user","password":PASSWORD}
-        transport = {"jls-config":{"enable":True, "dest":f"127.0.0.1:{paths.aux}", "sni":"localhost", "users":[user]}}
-        options["jls-opts"] = user
-    elif variant == "plaintext":
-        transport = {"allow-insecure":True}
-        client_host,client_port = "127.0.0.1",paths.aux
     elif variant in ("official", "tls", "ech", "chrome", "padding"):
         transport = {"certificate": cert.read_text() if ks else cert.name,
                      "private-key": key.read_text() if ks else key.name}
@@ -193,15 +182,11 @@ def anytls_pair(paths, root, variant, ks, kc):
                   "-s", f"{SERVER}:{paths.port}", "-sni", "localhost", "-p", PASSWORD]
     elif kc:
         client = kerlico_client(paths, c, "anytls", options)
-        if variant == "plaintext":
-            data = json.loads(c.read_text())
-            data["peer"] = f"{client_host}:{client_port}"
-            config(c, data)
     else:
         homedir = root / "mihomo-client"
         homedir.mkdir()
         client = config(c, {"log-level": "warning", "mode": "rule", "mixed-port": paths.socks, "proxies": [
-            {"name": "study", "type": "anytls", "server": client_host, "port": client_port, **options}],
+            {"name": "study", "type": "anytls", "server": SERVER, "port": paths.port, **options}],
             "rules": ["MATCH,study"]}, paths.mihomo, "-d", homedir, "-f")
     return server, client
 

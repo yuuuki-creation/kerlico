@@ -25,7 +25,7 @@ protocols/<id>/server  包 kerlico-<id>-server。只有服务端叶子可以依�
 
 本机 SOCKS5/HTTP 入口只在客户端叶子里有一份，见下文「客户端叶子和本机入口」。
 
-OpenVPN 的共享 crate 负责控制帧、rustls 控制通道和 AEAD 数据帧。服务端复用 `kerlico-wg` 里独立于 WireGuard 握手的 IP 流处理。`kerlico-wg` 使用 smoltcp 的 `socket-tcp-cubic` feature，OpenVPN 节点为其隧道内 TCP 连接选择 CUBIC。客户端通过 `kerlico-outbound` 打开 TCP 或 UDP 载体，在 Unix 上通过 `tun-rs` 提供 TUN 入口。
+OpenVPN 的共享 crate 负责控制帧、rustls 控制通道和 AEAD 数据帧。服务端复用 `kerlico-wg` 里独立于 WireGuard 握手的 IP 流处理。`kerlico-wg` 使用 smoltcp 的 `socket-tcp-cubic` feature，OpenVPN 节点为其隧道内 TCP 连接选择 CUBIC。客户端通过 `kerlico-outbound` 打开 TCP 载体，在 Unix 上通过 `tun-rs` 提供 TUN 入口。
 
 `protocols/socks/shared` 编解码 SOCKS5 地址和 UDP 封装。入站通过 Tokio 读取握手和 UDP 控制连接，再把流交给出站模块。客户端与 `landing-socks` 共用客户端 crate；连接代理所用的 TCP 和 UDP 套接字由出站模块打开。
 
@@ -51,23 +51,21 @@ mieru 共享 crate 将每个服务端 UDP 监听分配给一个按需启动的 T
 
 同步 `InboundStream::read_from_user_vectored_to` 同样使用标准库 `IoSlice`，把一批借用数据交给现有出站复制循环；默认适配单段读取，不增加包依赖。AnyTLS 持有接收端期间借出原地认证的载荷，原生 TCP 出口完成向量写入后才释放借用。
 
-AnyTLS 共享 crate 直接依赖 Tokio 的套接字就绪、任务和通知接口，让原生 TLS/明文会话的流持有接收状态并移交 `AsyncTcp`。接收端通过同一个向量借用契约交付数据，发送端通过 `AsyncWriteInput` 借出 PSH/TLS 载荷区域；拨号仍只在出站。socket2 0.5 仅作为该共享 crate 的测试依赖，用于构造实际套接字背压。
+AnyTLS 共享 crate 直接依赖 Tokio 的套接字就绪、任务和通知接口，让原生 TLS 和 ShadowTLS 会话的流持有接收状态并移交 `AsyncTcp`。接收端通过同一个向量借用契约交付数据，发送端通过 `AsyncWriteInput` 借出 PSH/TLS 载荷区域；拨号仍只在出站。socket2 0.5 仅作为该共享 crate 的测试依赖，用于构造实际套接字背压。
 
 `AsyncWriteInput` 允许编码器借出最终帧内存中的载荷区域。共享契约只描述互不重叠的 `IoSliceMut` 和本次填充长度；读取目标套接字仍属于出站。普通异步写入和借出输入区域的写入都通过 `AsyncWriteHalf` 交接，不增加协议依赖。
 
-VLESS 服务端直接依赖 Tokio 的套接字就绪与异步读写接口，使用 VLESS 共享包原有的 I/O 执行器移交已经建立的原生 TCP/TLS 字节流。测试用 socket2 构造单连接背压；它不增加运行时角色依赖。
+VLESS 服务端不再把字节流移交给原生异步出站；共享包的载体拨号使用 Tokio 的超时工具。测试用 socket2 构造单连接背压。
 
-工作区的 release 配置把 `kerlico-vless`、`kerlico-vless-server` 和 `kerlico-tls` 各编为一个代码生成单元。同一包被客户端或其他协议引用时也使用这项设置。原生 VLESS TCP/TLS 的实测数据见 [VLESS 性能记录](vless-performance.md#2026-11-18-原生-tcptls-固定-500-mbps)。
+工作区的 release 配置把 `kerlico-vless`、`kerlico-vless-server` 和 `kerlico-tls` 各编为一个代码生成单元。同一包被客户端或其他协议引用时也使用这项设置。保留组合的实测数据见 [VLESS 性能记录](vless-performance.md)。
 
-VLESS、AnyTLS 和 Hy2 都依赖 `kerlico-tls`。VLESS 和 Hy2 会开启这个引擎的 `quic` feature。AnyTLS 在普通连接上保留 rustls 取密钥和按方向处理记录的路径，浏览器指纹、ECH 以及需要修改首个 ClientHello 的载体使用共享引擎。JLS 的默认握手使用 rustls-jls，见 [AnyTLS](anytls.md#tls)。
+VLESS、AnyTLS 和 Hy2 都依赖 `kerlico-tls`。Hy2 的客户端和服务端 crate 开启这个引擎的 `quic` feature。AnyTLS 在普通连接上保留 rustls 取密钥和按方向处理记录的路径，浏览器指纹、ECH 和 ShadowTLS 握手使用共享引擎。
 
 共享 TLS 由 BoringSSL 完成握手并验证对端。TLS 1.3 接收层在连接内取得应用流量密钥及原生引擎的下一记录序号，使用 `ring` 直接在接收缓冲中认证和解密。TLS 1.2 及以下使用原生记录层。应用密钥只在连接内存中交接，写密钥文件仍由 `masterKeyLog` 配置控制。接收层处理 KeyUpdate，由当前持有发送密钥的记录层回复。新会话票据交还原生引擎校验，进入同一配置缓存。
 
-共享 TLS 的接收存储按实际填满的底层读取增长；普通 `Read` 使用至多四条最大 TLS 记录的预读空间，每次仍只交出一条记录，让 Vision 可以在记录之后切换直连。原生异步 VLESS 的底层套接字已经转为非阻塞，可以在交出批次之前继续取回已就绪的密文，至多保存十六条最大记录，然后通过原有向量借用接口交付认证明文。解密下一条记录时，接收层可把明文直接放入上一段明文末尾，让出站一次借用相邻记录。统一出站写完多少才消费多少；批次交出后不再读取、移动或覆盖其中的存储。它不等待新数据凑批次，后续错误留到有效字节交付后报告。
+共享 TLS 的接收存储按实际填满的底层读取增长；普通 `Read` 使用至多四条最大 TLS 记录的预读空间，每次仍只交出一条记录。解密下一条记录时，接收层可把明文直接放入上一段明文末尾，让出站一次借用相邻记录。统一出站写完多少才消费多少；批次交出后不再读取、移动或覆盖其中的存储。它不等待新数据凑批次，后续错误留到有效字节交付后报告。
 
-原生异步 VLESS 服务端可在 TLS 1.3 握手后接管发送记录。先由 BoringSSL 写出满长记录并核对该批记录数与写序号增量，再将该方向的序号和密钥交给 Rust。使用较小协商片段时继续由 BoringSSL 发送。接管后，出口一次可直接填入最多八条记录的载荷区，每条最多 16 KiB。应用数据、密钥更新和关闭通知共享同一发送序列。套接字出现背压时保存已封装密文的未写后缀。
-
-`protocols/hy2/shared` 持有 Hysteria 2 的认证和帧格式。VLESS 的 `hysteria` 载体复用认证与流类型；VLESS 命令仍由 VLESS 解析。独立 Hy2 的当前范围见 [Hysteria 2](hy2.md)。
+`protocols/hy2/shared` 持有 Hysteria 2 的认证和帧格式。当前范围见 [Hysteria 2](hy2.md)。
 
 工作区固定的 Quinn 使用套接字报告的 GSO 能力组织发送批次；合并后的单次 UDP 提交至多 65,507 字节，一次驱动最多交付 128 个数据报或 256 KiB，随后让其他任务继续。密文缓冲按实际需要增长并复用，不为安静连接预留整批存储。套接字背压时保留原批次，恢复后计入本次驱动的预算，不重新生成包或推进密钥。MTU、拥塞控制和实际发包时机仍由原 QUIC 状态机决定，不等待额外数据凑批次。
 
@@ -158,7 +156,7 @@ kerlico-client --mieru-proxy client.json    # 同一路径，protocol 固定为 
 
 LAN 开关为真时，枚举实际接口上的 IPv4 私网和链路本地地址，以及 IPv6 ULA 和链路本地地址，逐一绑定。IPv6 设置 `IPV6_V6ONLY`，链路本地地址携带接口作用域。没有合适地址时拒绝，不扩大到公网 wildcard。所有端口成功绑定后才开始接入，失败时释放先前绑定的端口。`Proxy::start(upstream, &LocalEntry)` 返回的句柄提供 `socks5_addrs()`、`http_addrs()`、`wait()` 和 `close()`；释放句柄会停止监听并等待受控任务。
 
-SOCKS5 包含 `CONNECT` 和 `UDP ASSOCIATE`，只接受无认证方法。UDP 关联受 TCP 控制连接的生命周期约束，验证请求声明的地址和实际来源，端口为 0 时固定第一个合法 UDP 来源。拒绝分片注入，回复写出协议给的来源地址。HTTP 代理接受普通请求和 `CONNECT`。普通 HTTP 按每个请求的目标打开一条流，支持 Content-Length、chunked 和同一本机连接上的跨目标请求。CONNECT 保留预读的隧道数据。头部、行长度和消息边界有上限，冲突的长度、非法地址和不支持的升级或期望明确拒绝。本机 TCP 读到 EOF 后保留反向响应，直到对端关闭、取消或 300 秒空闲。接入的本机连接设置 `TCP_NODELAY`，否则分两次写回应用的数据要等应用的延迟确认。SOCKS5 和 HTTP CONNECT 的 TCP 转发每个方向一次复制最多 64 KiB：从本机一次读到的数据整段交给协议写一次，协议一次交出的数据整段写回本机。
+SOCKS5 包含 `CONNECT` 和 `UDP ASSOCIATE`，只接受无认证方法；这里指本机入口。上游 `socks` 协议本身支持用户名密码，见 [SOCKS5](socks.md)。UDP 关联受 TCP 控制连接的生命周期约束，验证请求声明的地址和实际来源，端口为 0 时固定第一个合法 UDP 来源。拒绝分片注入，回复写出协议给的来源地址。HTTP 代理接受普通请求和 `CONNECT`。普通 HTTP 按每个请求的目标打开一条流，支持 Content-Length、chunked 和同一本机连接上的跨目标请求。CONNECT 保留预读的隧道数据。头部、行长度和消息边界有上限，冲突的长度、非法地址和不支持的升级或期望明确拒绝。本机 TCP 读到 EOF 后保留反向响应，直到对端关闭、取消或 300 秒空闲。接入的本机连接设置 `TCP_NODELAY`，否则分两次写回应用的数据要等应用的延迟确认。SOCKS5 和 HTTP CONNECT 的 TCP 转发每个方向一次复制最多 64 KiB：从本机一次读到的数据整段交给协议写一次，协议一次交出的数据整段写回本机。
 
 普通 HTTP 连接在两个请求之间收到 EOF 时正常结束。仅收到部分请求头或请求体时会拒绝该请求，并释放已为它打开的上游流。上传请求体时也会读取上游响应。若上游提前返回最终响应（例如 413），入口会停止上传，转发该响应并关闭本机连接，避免把剩余请求体当作下一条请求。写入上游请求体失败后，入口最多等 1 秒接收响应首字节，收到完整的 103 等临时响应后重新计时。已经开始接收的响应允许分段到达，仍受 300 秒空闲上限约束。空闲等待下一次请求的计时从上一次响应转发完毕开始。
 

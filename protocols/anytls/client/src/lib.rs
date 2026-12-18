@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use kerlico_anytls::session::{Session, Stream as WireStream};
 use kerlico_anytls::tls::{ClientTransport, HANDSHAKE_TIMEOUT};
-use kerlico_anytls::{jls, password_hash, rest, shadow, Family, Scheme, SchemeCell, Target, UOT_V2};
+use kerlico_anytls::{password_hash, shadow, Family, Scheme, SchemeCell, Target, UOT_V2};
 use kerlico_shared::runtime::{NetworkConnection, NetworkDial, NetworkRoute, RuntimeContext};
 use kerlico_shared::{
     Association, ClientEntry, Destination, InboundStream, OpenError, PeerAddr, PlaneFault, Settings, Stream,
@@ -60,9 +60,7 @@ struct Pool {
 
 enum Carrier {
     Tls(ClientTransport),
-    Jls(jls::Client),
     Shadow(shadow::Client),
-    Rest(rest::Client),
 }
 
 #[derive(Default)]
@@ -79,15 +77,7 @@ impl Client {
     pub fn new(host: &str, port: u16, settings: &Settings) -> Result<Self, OpenError> {
         let plan = config::Plan::parse(host, settings)?;
         let runtime = settings.runtime().map(Arc::downgrade);
-        let carrier = if let Some(jls) = &plan.jls {
-            Carrier::Jls(jls::Client::new(
-                &jls.username, &jls.password, plan.alpn_given.then_some(plan.tls.alpn.as_slice()),
-                &plan.tls.client_fingerprint,
-            ).map_err(|_| OpenError::Settings)?)
-        } else if let Some(rest) = &plan.rest {
-            Carrier::Rest(rest::Client::new(&rest.password, &rest.version_hint, &rest.restls_script, &plan.tls)
-                .map_err(|_| OpenError::Settings)?)
-        } else if let Some(shadow) = &plan.shadow {
+        let carrier = if let Some(shadow) = &plan.shadow {
             let version = shadow::Version::parse(shadow.version).map_err(|_| OpenError::Settings)?;
             Carrier::Shadow(shadow::Client::new(version, &shadow.password, &plan.tls, plan.alpn_given)
                 .map_err(|_| OpenError::Settings)?)
@@ -241,9 +231,7 @@ impl Pool {
         tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let link = match &self.carrier {
             Carrier::Tls(tls) => tls.connect(tcp, &self.sni)?,
-            Carrier::Jls(jls) => jls.connect(tcp, &self.sni)?,
             Carrier::Shadow(shadow) => shadow.connect(tcp, &self.sni)?,
-            Carrier::Rest(rest) => rest.connect(tcp, &self.sni)?,
         };
         let session = Session::client(link, self.padding.clone(), &self.metadata, &self.password)?;
         let seq = {

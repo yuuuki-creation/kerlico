@@ -3,7 +3,6 @@
 
 mod v3;
 pub use v3::{accept as accept_v3, find_password};
-pub(crate) use v3::{is_tls13, server_random};
 
 use std::io::{self, Cursor, Read, Write};
 use std::net::{Shutdown, TcpStream};

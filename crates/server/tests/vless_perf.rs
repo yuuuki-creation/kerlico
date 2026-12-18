@@ -29,8 +29,6 @@
 mod cases;
 #[path = "vless_support/mod.rs"]
 mod support;
-#[path = "vless_support/xdrive_mock.rs"]
-mod xdrive_mock;
 #[path = "vless_support/study.rs"]
 mod study;
 
@@ -46,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use cases::{Case, Keys, Payload, Security, INGRESS_ID, TLS_NAME};
+use cases::{Case, Keys, INGRESS_ID};
 use support::{available_port, localhost, run_dir, tcp_connect, write_json, Echo, Process, Result};
 
 const XRAY_VERSION: &str = "26.10.31";
@@ -119,21 +117,11 @@ fn measurable(case: &Case) -> bool {
         "sockopt-mixed-case",
         "xmux-",
         "max-streams-1",
-        "custom-headers",
-        "early-data",
-        "ticket-reconnect",
-        "-pinned",
         "separate-download",
-        "xhttp-h1-header-get",
-        "xhttp-h2-cookie-options",
-        "xhttp-h3-query-get",
-        "xhttp-h1-stream-patch",
         "udp53",
         "udp443",
     ];
     !case.rejected
-        && case.mock.is_none()
-        && !case.resume
         && !case.separate_download()
         && !SKIPPED.iter().any(|skipped| case.name.contains(skipped))
 }
@@ -204,7 +192,7 @@ struct Origin {
 }
 
 impl Origin {
-    fn tcp(tls: Option<Arc<kerlico_vless::ServerConfig>>) -> Result<Self> {
+    fn tcp() -> Result<Self> {
         let listener = std::net::TcpListener::bind(localhost(0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -214,22 +202,12 @@ impl Origin {
             while !running.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let tls = tls.clone();
                         thread::spawn(move || {
                             let _ = stream.set_nodelay(true);
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-                            match tls {
-                                Some(config) => {
-                                    if let Ok(stream) = kerlico_vless::accept_tls(stream, config) {
-                                        let _ = echo(stream);
-                                    }
-                                }
-                                None => {
-                                    let _ = echo(stream);
-                                }
-                            }
+                            let _ = echo(stream);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
@@ -286,15 +264,8 @@ fn open_ingress(port: u16, origin: u16, udp: bool, read_timeout: Option<Duration
     Ok(Box::new(kerlico_vless::ResponseReader::new(stream)))
 }
 
-fn open_tcp(front: u16, origin: u16, inject: bool, inner_tls: bool) -> Result<Box<dyn Duplex>> {
-    use tokio_rustls::rustls::{pki_types::ServerName, ClientConnection, StreamOwned};
-    let stream: Box<dyn Duplex> = if inject { open_ingress(front, origin, false, None)? } else { Box::new(tcp_connect(front)?) };
-    if !inner_tls {
-        return Ok(stream);
-    }
-    let tls = kerlico_vless::client_config(&[], true).map_err(|_| "make inner TLS client")?;
-    let client = ClientConnection::new(tls, ServerName::try_from(TLS_NAME)?).map_err(|error| format!("inner TLS client: {error}"))?;
-    Ok(Box::new(StreamOwned::new(client, stream)))
+fn open_tcp(front: u16, origin: u16, inject: bool) -> Result<Box<dyn Duplex>> {
+    if inject { open_ingress(front, origin, false, None) } else { Ok(Box::new(tcp_connect(front)?)) }
 }
 
 #[derive(Default)]
@@ -564,7 +535,6 @@ struct Rig {
     origin: u16,
     inject: bool,
     udp: bool,
-    inner_tls: bool,
 }
 
 /// Runs the load against the tunnel and returns the measurements of one round.
@@ -572,8 +542,8 @@ fn load(rig: &Rig, settings: &Settings, pids: &[(&str, u32)]) -> Result<Value> {
     let stop = AtomicBool::new(false);
     let counters = Counters::default();
     let open: Box<dyn Fn() -> Result<Box<dyn Duplex>> + Sync> = {
-        let (front, origin, inject, inner_tls) = (rig.front, rig.origin, rig.inject, rig.inner_tls);
-        Box::new(move || open_tcp(front, origin, inject, inner_tls))
+        let (front, origin, inject) = (rig.front, rig.origin, rig.inject);
+        Box::new(move || open_tcp(front, origin, inject))
     };
     // A first exchange proves the tunnel works before anything is counted. A REALITY server may hold it
     // while it probes its decoy.
@@ -720,16 +690,11 @@ fn kerlico_ingress_client(case: &Case, keys: &Keys, front: u16, peer: u16) -> Va
 
 fn measure(xray: &Path, kerlico: &Path, dir: &Path, case: &Case, direction: Direction, settings: &Settings) -> Result<Value> {
     let mut keys = Keys::generate(dir, case)?;
-    let bind = if study::veth() { std::net::SocketAddrV4::new(study::SERVER, 0) } else { localhost(0) };
-    let storage = case.mock.map(|service| xdrive_mock::Mock::start_on(bind, service, case.security, &keys.cert_pem, &keys.key_pem)).transpose()?;
-    keys.mock_addr = storage.as_ref().map(|storage| storage.addr);
-    let decoy = if matches!(case.security, Security::Reality) {
+    let decoy = {
         let config = kerlico_vless::server_config(&keys.cert_pem, &keys.key_pem, &["h2".into(), "http/1.1".into()]).map_err(|_| "make REALITY TLS target")?;
         let echo = Echo::tcp(Some(config))?;
         keys.decoy = echo.port;
-        Some(echo)
-    } else {
-        None
+        echo
     };
     enum Origins {
         Udp(Echo),
@@ -746,15 +711,12 @@ fn measure(xray: &Path, kerlico: &Path, dir: &Path, case: &Case, direction: Dire
     let origin = if case.payload.udp() {
         Origins::Udp(Echo::udp(case.payload.origin_port())?)
     } else {
-        let tls = (case.payload == Payload::InnerTls)
-            .then(|| kerlico_vless::server_config(&keys.cert_pem, &keys.key_pem, &[]).map_err(|_| "make inner TLS echo origin"))
-            .transpose()?;
-        Origins::Tcp(Origin::tcp(tls)?)
+        Origins::Tcp(Origin::tcp()?)
     };
     let peer = available_port()?;
     if case.separate_download() { keys.download = peer; }
     let mut front = available_port()?;
-    while front == peer || front == origin.port() || decoy.as_ref().is_some_and(|target| front == target.port) {
+    while front == peer || front == origin.port() || front == decoy.port {
         front = available_port()?;
     }
     let server_cpus = &settings.server_cpus;
@@ -784,11 +746,10 @@ fn measure(xray: &Path, kerlico: &Path, dir: &Path, case: &Case, direction: Dire
         origin: origin.port(),
         inject: true,
         udp: case.payload.udp(),
-        inner_tls: case.payload == Payload::InnerTls,
     };
     let result = load(&rig, settings, &[(server_name, server.id()), (client_name, client.id())]);
     drop((server, client));
-    if result.is_ok() { if let Some(mock) = storage { mock.verify(false)?; } }
+    drop(decoy);
     result
 }
 
@@ -802,8 +763,8 @@ fn vless_perf() {
     if let Some(path) = std::env::var_os("PERF_CATALOG") {
         let catalog: Vec<Value> = cases::cases().into_iter().chain(cases::rejected_cases()).map(|case|
             json!({"case":case.name,"allowed":!case.rejected,"udp":case.payload.udp(),
-                   "origin_port":case.payload.origin_port(),"inner_tls":case.payload==Payload::InnerTls,
-                   "mock":case.mock.is_some(),"reconnect":case.resume,"separate_download":case.separate_download(),
+                   "origin_port":case.payload.origin_port(),
+                   "separate_download":case.separate_download(),
                    "legacy_benchmark":measurable(&case)})).collect();
         fs::write(path, serde_json::to_vec_pretty(&catalog).unwrap()).unwrap();
         return;
@@ -843,7 +804,7 @@ fn vless_perf() {
     // The tunnel is never faster than the load generator and the echo origin on their own cores.
     for (kind, udp) in [("tcp", false), ("udp", true)] {
         let udp_echo = udp.then(|| Echo::udp(0).expect("direct UDP origin"));
-        let tcp_echo = (!udp).then(|| Origin::tcp(None).expect("direct TCP origin"));
+        let tcp_echo = (!udp).then(|| Origin::tcp().expect("direct TCP origin"));
         let port = udp_echo.as_ref().map_or_else(|| tcp_echo.as_ref().map_or(0, |origin| origin.port), |echo| echo.port);
         let stop = AtomicBool::new(false);
         let counters = Counters::default();

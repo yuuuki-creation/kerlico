@@ -104,13 +104,8 @@ def measure(opts, root, protocol, variant, role, rate, direction):
             stack.callback(subprocess.run, [*END, "iptables", "-D", *rule], check=True)
         helpers = {name: spawn(name, "5", [], command) for name, command in opts.chain_helpers}
 
-        if protocol == "anytls" and variant == "plaintext":
-            bridge = Path(__file__).resolve().with_name("tls_bridge.py")
-            proc = spawn("tls-bridge", "4", END, [sys.executable, bridge, str(opts.aux), SERVER, str(opts.port),
-                                                   root/"cert.pem", root/"key.pem"])
-            marker(root/"tls-bridge.log", "listening", proc)
-        if protocol == "anytls" and variant.startswith(("shadowtls", "restls", "jls")):
-            mode = "tls12" if variant in ("shadowtls1","restls12") else "tls13-no-tickets" if variant=="shadowtls2" else "tls13"
+        if protocol == "anytls" and variant.startswith("shadowtls"):
+            mode = "tls12" if variant == "shadowtls1" else "tls13-no-tickets" if variant == "shadowtls2" else "tls13"
             target = Path(__file__).resolve().with_name("tls_target.py")
             command = [sys.executable, target, str(opts.aux), root/"cert.pem", root/"key.pem", mode]
             if opts.target_fixture:

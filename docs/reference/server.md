@@ -23,7 +23,7 @@
 
 WireGuard、Hy2 和 SS2022 与其余已实现的入口使用同样的非阻塞取流契约。队列为空时返回 `OpenError::Again`，继续由入队通知唤醒调度器。
 
-[Hy2](hy2.md) 每条 TCP 流和每个 UDP 会话内的各目标各交出一个 `Handoff`。同一 UDP 会话的 `Handoff` 都带同一个会话标记。需要向客户端报告连接结果的入站用 `InboundStream::report_connect`。出站在目标拨号完成后、开始复制载荷前调用；分流或 DNS 无法得到拨号目标时也报告失败。支持 TCP 半关闭的流可以保留另一方向继续传输。握手目标如果已经打开（如 ShadowTLS v2/v3 或 RestLS 回落），运行时让出站在原套接字上接续复制，不重新拨号。
+[Hy2](hy2.md) 每条 TCP 流和每个 UDP 会话内的各目标各交出一个 `Handoff`。同一 UDP 会话的 `Handoff` 都带同一个会话标记。需要向客户端报告连接结果的入站用 `InboundStream::report_connect`。出站在目标拨号完成后、开始复制载荷前调用；分流或 DNS 无法得到拨号目标时也报告失败。支持 TCP 半关闭的流可以保留另一方向继续传输。握手目标如果已经打开（如 ShadowTLS 回落），运行时让出站在原套接字上接续复制，不重新拨号。
 
 同步复制 UDP 时，写入出口返回 `OpenError::Again` 或写回入站返回 `PlaneFault::Again` 都只丢弃当前数据报，后续数据报仍可通过。写回时，`forward_datagram` 让协议能够区分实际写入与按协议规则丢弃。因背压或报文过长被拒收的数据报不计入流量，也不刷新转发的空闲时间。
 
@@ -230,15 +230,13 @@ outbound>>>出口>>>traffic>>>downlink
 
 复制开始时，`Traffic::bind` 取得该用户、节点和出口的六个原子计数句柄。随后每个成功复制块直接累加句柄，名称格式化和注册表锁不进入数据路径。API 仍按上述名称查询同一批计数，活跃连接的更新立即可见，不等连接结束才汇总。`Stats` 原有的按名称组成计数的更新方法仍保留。
 
-SS2022、Hy2、经 mieru 服务端 UDP 监听承载的 TCP 会话、原生 TLS/明文 AnyTLS 和由原生 TCP/TLS 直接承载的普通 VLESS TCP 字节流，在完成嗅探、分流和拨号结果响应后，可以把原有解析、加解密和预读状态一次性交成 `AsyncTcp`。VLESS 首响应仍等首批下行数据，不因交接而提前发送。AnyTLS 的 FIN 仍同时结束流的两个方向，没有改成 TCP 半关闭。原生 TCP 出口由出站模块拨号，再在入站已有的 Tokio 执行器上用一个任务同时推进两个方向；准备这条流的线程随交接结束退出，不为稳态转发保留两条阻塞线程。同步 `Outbound::dispatch` 仍等待转发结束，服务端使用允许移交任务的入口；它们共享同一次选路、拨号和复制实现。交接失败时终止这条流，不在已经改变或移走的 I/O 状态上重新尝试另一条路径。
+SS2022、Hy2、经 mieru 服务端 UDP 监听承载的 TCP 会话、原生 TLS 和 ShadowTLS AnyTLS 在完成嗅探、分流和拨号结果响应后，可以把原有解析、加解密和预读状态一次性交成 `AsyncTcp`。AnyTLS 的 FIN 仍同时结束流的两个方向，没有改成 TCP 半关闭。原生 TCP 出口由出站模块拨号，再在入站已有的 Tokio 执行器上用一个任务同时推进两个方向；准备这条流的线程随交接结束退出，不为稳态转发保留两条阻塞线程。同步 `Outbound::dispatch` 仍等待转发结束，服务端使用允许移交任务的入口；它们共享同一次选路、拨号和复制实现。交接失败时终止这条流，不在已经改变或移走的 I/O 状态上重新尝试另一条路径。
 
 异步转发直接借用协议持有的已认证明文，出口实际写出多少才消费和累计多少；目标读取使用有界缓冲。原生 TCP 源站先注册可读通知，套接字就绪后才向协议编码器借用发送空间。两端背压直接停止对应 future 的推进，不另排入无界队列。任一方向收到 EOF 只关闭对侧写半边，另一方向继续。双向共用 300 秒无成功交付字节的期限；超时或任一方向发生错误时释放两边的读写状态，正在等可写的操作也随任务退出。WARP、落地和未交出异步状态的协议继续由原出口接口驱动。
 
 异步读取明确区分协议已有的认证缓冲和没有缓冲的字节流。前者直接交付原缓冲，后者由出站分配通用读取缓冲，协议不另定通用转发容量。同步与异步复制共用同一份 1 MiB 通用读取容量及 300 秒空闲规则；一次读取只取已经可读的字节，不等待凑满。这让更换执行方式时保留原来的读取粒度。
 
 原生异步转发在每批交付后刷新写端。一个方向连续读写满 256 KiB 后主动让出执行器。如果读取、向对端交付或刷新已返回 `Pending`，任务已经让出执行器，恢复时重新累计。这使持续可读的大流定期让出执行时间，也避免间歇到达的短批次在刚恢复后重复让出。
-
-VLESS 的原生异步源连续交付已经可读的明文。TLS 1.3 直接借出协议接收缓冲中的多条认证记录，不另分配通用复制缓冲；其他原生字节流在通用读取容量内合批。TLS 记录边界不强迫出口逐条写入。当前批次之后的读取错误先保留，出口成功写完有效字节后才读取下一批或处理该错误。
 
 协议还可以借出多段已经认证的缓冲。统一出站使用同一个复制循环，在目标支持时一次 `write_vectored` 交付这些切片；部分写入只消费实际写出的前缀。目标不支持向量写入时先交付第一段。握手和嗅探前缀保留在最前，缓冲未交付前不再读取下一批，计数、背压、半关闭和空闲规则不变。协议只拥有记录及其存储，出口仍独占目标套接字。
 
@@ -282,10 +280,31 @@ Linux 上，绑定到协议执行器的原生 UDP 共享套接字请求 2 MiB �
         { "geosite": ["cn"], "outbound": "landing" },
         { "geoip": ["cn"], "outbound": "default" }
       ],
-      "settings": {}
+      "settings": {
+        "decryption": "none",
+        "security": "reality",
+        "flow": "xtls-rprx-vision",
+        "privateKey": "<base64url 私钥>",
+        "serverNames": ["www.example.com"],
+        "shortIds": ["12ab34cd"],
+        "target": "127.0.0.1:8443"
+      }
     }
   ],
-  "landing": { "protocol": "vless", "address": "203.0.113.10", "port": 443, "settings": {} },
+  "landing": {
+    "protocol": "vless",
+    "address": "203.0.113.10",
+    "port": 443,
+    "settings": {
+      "id": "...",
+      "encryption": "none",
+      "flow": "xtls-rprx-vision",
+      "security": "reality",
+      "serverName": "www.example.com",
+      "publicKey": "<base64url 公钥>",
+      "shortId": "12ab34cd"
+    }
+  },
   "bridges": [
     {
       "tag": "home",
@@ -293,7 +312,15 @@ Linux 上，绑定到协议执行器的原生 UDP 共享套接字请求 2 MiB �
       "port": 443,
       "outbound": "default",
       "rules": [],
-      "settings": { "id": "...", "encryption": "none" }
+      "settings": {
+        "id": "...",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision",
+        "security": "reality",
+        "serverName": "www.example.com",
+        "publicKey": "<base64url 公钥>",
+        "shortId": "12ab34cd"
+      }
     }
   ],
   "dns": {
@@ -326,7 +353,7 @@ Linux 上，绑定到协议执行器的原生 UDP 共享套接字请求 2 MiB �
 
 管理接口和 DNS 监听启动失败时记录错误，其他服务继续运行。TCP 监听遇到临时错误会重试，无法创建处理线程时只关闭本次接入的连接。
 
-`bridges` 可以不写。每一项是一个 VLESS 反向桥节点，对应 Xray 带 `reverse.tag` 的 VLESS 出站。`tag` 是节点名，和 `inbounds` 共用一个名字空间；桥上的流在计数里也用它作用户名。`address` 和 `port` 是 Portal。`settings` 是 VLESS 客户端设置，写法和 VLESS 落地相同，例如 `id`、`encryption`、`flow` 以及传输和安全字段。`outbound`、`rules` 和 `sniffing` 的写法和入站节点相同。这一项需要服务端叶子的 `landing-vless` feature；没有它的构建拒绝含 `bridges` 的配置。
+`bridges` 可以不写。每一项是一个 VLESS 反向桥节点，对应 Xray 带 `reverse.tag` 的 VLESS 出站。`tag` 是节点名，和 `inbounds` 共用一个名字空间；桥上的流在计数里也用它作用户名。`address` 和 `port` 是 Portal。`settings` 是 VLESS 客户端设置，写法和 VLESS 落地相同，例如 `id`、`encryption`、`flow` 以及 REALITY 的 `security`、`publicKey`、`shortId`、`serverName` 字段；`network` 写 `xhttp` / `splithttp` 时 `flow` 必须为空。`outbound`、`rules` 和 `sniffing` 的写法和入站节点相同。这一项需要服务端叶子的 `landing-vless` feature；没有它的构建拒绝含 `bridges` 的配置。
 
 桥对 Portal 的连接按 Xray 的方式维护。每 2 秒检查一次。没有活动连接，或活动连接平均承载的会话超过 16 个时，再开一条。会话数包括 Portal 的控制会话，平均值向下取整。Portal 的控制消息改成 DRAIN 后，这条连接不再计入，已有会话继续。断开的连接被移出，下一次检查按同样的条件补开。连 Portal 失败只打日志，2 秒后再试，不让配置加载失败。
 

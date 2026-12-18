@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::Value;
 
-use super::{invalid, push_header};
+use super::invalid;
 
 #[cfg(test)]
 mod tests;
@@ -38,8 +38,6 @@ pub struct XhttpRequest<'a> {
     pub target: String,
     pub headers: Vec<(String, String)>,
     pub body: &'a [u8],
-    streaming: bool,
-    packet: bool,
 }
 
 impl XhttpRequest<'_> {
@@ -61,35 +59,6 @@ impl XhttpRequest<'_> {
             .collect()
     }
 
-    pub fn write_h1(&self, socket: &mut dyn Write, authority: &str) -> io::Result<()> {
-        ::http::HeaderValue::from_str(authority).map_err(|_| invalid("XHTTP Host"))?;
-        let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: {authority}\r\n",
-            self.method, self.target
-        );
-        for (name, value) in &self.headers {
-            if name == "content-length"
-                || name == "transfer-encoding"
-                || (!self.packet && name == "connection")
-            {
-                continue;
-            }
-            push_header(&mut head, name, value);
-        }
-        // Go's HTTP/1 server can drain an open request body before writing a response
-        // on a reusable connection. Xray also disables reuse for streaming requests.
-        if !self.packet {
-            head.push_str("Connection: close\r\n");
-        }
-        if self.streaming {
-            head.push_str("Transfer-Encoding: chunked\r\n");
-        } else if self.packet {
-            push_header(&mut head, "Content-Length", &self.body.len().to_string());
-        }
-        head.push_str("\r\n");
-        socket.write_all(head.as_bytes())?;
-        socket.write_all(self.body)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -350,7 +319,13 @@ impl XhttpConfig {
         if !matches!(network.as_str(), "xhttp" | "splithttp") {
             return Err(setting_error("downloadSettings network"));
         }
-        let security = nonempty(get("security").to_ascii_lowercase(), "none");
+        let security = get("security").to_ascii_lowercase();
+        if security != "reality" {
+            return Err(setting_error("downloadSettings security"));
+        }
+        if stream.get("tlsSettings").is_some_and(|value| !value.is_null()) {
+            return Err(setting_error("downloadSettings security"));
+        }
         let mut fields = BTreeMap::new();
         for (value, label) in [
             (
@@ -360,12 +335,7 @@ impl XhttpConfig {
                 "downloadSettings xhttpSettings",
             ),
             (
-                match security.as_str() {
-                    "none" => None,
-                    "tls" => stream.get("tlsSettings"),
-                    "reality" => stream.get("realitySettings"),
-                    _ => return Err(setting_error("downloadSettings security")),
-                },
+                stream.get("realitySettings"),
                 "downloadSettings security settings",
             ),
         ] {
@@ -382,10 +352,8 @@ impl XhttpConfig {
                 fields.insert(key.clone(), text);
             }
         }
-        if security == "reality" {
-            if let Some(password) = fields.remove("password").filter(|value| !value.is_empty()) {
-                fields.insert("publicKey".to_owned(), password);
-            }
+        if let Some(password) = fields.remove("password").filter(|value| !value.is_empty()) {
+            fields.insert("publicKey".to_owned(), password);
         }
         for key in ["sockopt", "finalmask"] {
             if let Some(value) = stream.get(key).filter(|value| !value.is_null()) {
@@ -549,8 +517,6 @@ impl XhttpConfig {
             target,
             headers,
             body,
-            streaming,
-            packet,
         })
     }
 

@@ -1,12 +1,11 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{invalid, settings, PacketIo, UDP_POLL};
+use super::{invalid, settings};
 
 #[derive(Clone)]
 pub struct GeoIpMatcher {
@@ -89,12 +88,6 @@ impl IpNetwork {
         matches!(self, Self::V4(..)) == addr.is_ipv4()
     }
 
-    pub(super) fn sample(self, entropy: u128) -> IpAddr {
-        match self {
-            Self::V4(net, mask) => Ipv4Addr::from(net | (entropy as u32 & !mask)).into(),
-            Self::V6(net, mask) => Ipv6Addr::from(net | (entropy & !mask)).into(),
-        }
-    }
 }
 
 #[derive(Clone, Default)]
@@ -206,123 +199,4 @@ impl Filter {
                 .is_some_and(|allowed| !allowed.matches(ip))
     }
 
-    pub(super) fn wrap(&self, inner: Arc<dyn PacketIo>) -> Arc<dyn PacketIo> {
-        Arc::new(FilteredPackets {
-            inner,
-            filter: self.clone(),
-        })
-    }
-}
-
-struct FilteredPackets {
-    inner: Arc<dyn PacketIo>,
-    filter: Filter,
-}
-
-impl PacketIo for FilteredPackets {
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let deadline = Instant::now() + UDP_POLL;
-        while Instant::now() < deadline {
-            let (n, peer) = self.inner.recv_from(out)?;
-            if !self.filter.rejects(peer.ip()) {
-                return Ok((n, peer));
-            }
-        }
-        Err(io::ErrorKind::WouldBlock.into())
-    }
-
-    fn send_to(&self, packet: &[u8], peer: SocketAddr) -> io::Result<usize> {
-        self.inner.send_to(packet, peer)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filter_groups_inverted_cidrs_and_honors_block_precedence() {
-        let filter = Filter::parse(
-            serde_json::json!({
-                "allowedSourceIPs": ["!10.0.0.0/8", "!192.168.0.0/16", "geoip:office"],
-                "blockedSourceIPs": ["ext-ip:example.dat:block"]
-            }),
-            &|file, category| match (file, category) {
-                ("geoip.dat", "OFFICE") => Ok(GeoIpMatcher::new(true, false, |ip| {
-                    ip == IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4))
-                })),
-                ("example.dat", "BLOCK") => Ok(GeoIpMatcher::new(true, false, |ip| {
-                    ip == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2))
-                })),
-                _ => Err(invalid("unknown GeoIP fixture")),
-            },
-        )
-        .unwrap();
-        for (source, blocked) in [
-            ("10.0.0.4", false),
-            ("::ffff:10.0.0.4", false),
-            ("10.0.0.5", true),
-            ("192.168.0.4", true),
-            ("203.0.113.1", false),
-            ("203.0.113.2", true),
-            ("2001:db8::1", true),
-        ] {
-            assert_eq!(filter.rejects(source.parse().unwrap()), blocked, "{source}");
-        }
-    }
-
-    #[test]
-    fn inverted_geoip_matches_only_address_families_in_its_catalog() {
-        let filter = Filter::parse(
-            serde_json::json!({ "blockedSourceIPs": ["geoip:!office"] }),
-            &|_, _| {
-                Ok(GeoIpMatcher::new(false, true, |ip| {
-                    ip == Ipv6Addr::LOCALHOST
-                }))
-            },
-        )
-        .unwrap();
-        for (source, blocked) in [("192.0.2.1", false), ("::1", false), ("2001:db8::1", true)] {
-            assert_eq!(filter.rejects(source.parse().unwrap()), blocked, "{source}");
-        }
-    }
-
-    struct BlockedTraffic(Instant);
-
-    impl PacketIo for BlockedTraffic {
-        fn local_addr(&self) -> io::Result<SocketAddr> {
-            Ok("127.0.0.1:1".parse().unwrap())
-        }
-
-        fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            if Instant::now() >= self.0 {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            out[0] = 1;
-            Ok((1, "192.0.2.1:1234".parse().unwrap()))
-        }
-
-        fn send_to(&self, packet: &[u8], _: SocketAddr) -> io::Result<usize> {
-            Ok(packet.len())
-        }
-    }
-
-    #[test]
-    fn a_flood_of_blocked_datagrams_still_yields_to_the_caller() {
-        let filter = Filter::parse(
-            serde_json::json!({ "blockedSourceIPs": ["192.0.2.1"] }),
-            &|_, _| unreachable!(),
-        )
-        .unwrap();
-        let traffic = Arc::new(BlockedTraffic(Instant::now() + UDP_POLL * 4));
-        let masked = filter.wrap(traffic);
-        assert_eq!(
-            masked.recv_from(&mut [0]).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-    }
 }

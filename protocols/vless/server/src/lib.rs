@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU64;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -13,15 +13,13 @@ use kerlico_shared::{
     Transport, UserEmail,
 };
 use kerlico_vless::{
-    decode_reality_key, decode_short_id, decode_udp, encode_response, grpc_path, host_matches, normalize_path, parse_id, reality_reader, reality_writer_at, server_key, AppReader, AppWriter, EncReader, EncWriter, RealityDuplex,
-    Command, Request, Response,
-    GrpcConnection, GrpcStream, HttpIo, Session, XhttpBodyWriter, ChunkPair,
+    decode_reality_key, decode_short_id, decode_udp, encode_response, host_matches, parse_id,
+    reality_reader, reality_writer_at, AppReader, AppWriter, RealityDuplex,
+    Command, Request, Response, XhttpBodyWriter,
     decode_mux, MuxFrame, MuxUplink, DATA, END, KEEP, KEEPALIVE, NEW, HTTP2_PREFACE,
-    ChunkReader, HttpHead, XhttpConfig, XhttpRequestKind, read_http_head_with_limit, write_xhttp_response,
-    HttpPrefaceRead, RawHttpConfig, RawHttpWrite, UpgradeConfig,
+    XhttpConfig, XhttpRequestKind,
 };
 
-mod async_native;
 
 #[derive(Clone)]
 struct RealityConfig {
@@ -666,28 +664,21 @@ fn reality_config(settings: &Settings) -> Result<RealityConfig, OpenError> {
     Ok(RealityConfig { private, policy: kerlico_vless::RealityPolicy { server_names, short_ids, min_client_ver, max_client_ver, max_time_diff }, alpn: names, proof, target })
 }
 
-type Decryption = (Vec<kerlico_vless::NfsKey>, u8, u64, u64, kerlico_vless::Pad);
-
 struct Users {
     masks: kerlico_vless::finalmask::FinalMask,
     node: NodeTag,
     entries: Mutex<BTreeMap<[u8; 16], Account>>,
-    encryption: Option<Decryption>,
-    allow_plain: bool,
     allow_vision: bool,
     fallback: FallbackSet,
     xudp: XudpSessions,
 }
 
 impl Users {
-    fn new(encryption: Option<Decryption>, settings: &Settings, node: &NodeTag) -> Result<Self, OpenError> {
-        let allow_plain = encryption.is_some() || settings.text("security").unwrap_or("none") != "none" || settings.text("trusted").ok() == Some("true");
+    fn new(settings: &Settings, node: &NodeTag, allow_vision: bool) -> Result<Self, OpenError> {
         let masks = final_masks(settings)?;
         masks.validate(kerlico_vless::finalmask::Side::Server).map_err(|_| OpenError::Settings)?;
-        Ok(Self { masks, node: node.clone(), entries: Mutex::new(BTreeMap::new()), encryption, allow_plain, allow_vision: settings.text("network").ok() != Some("xdrive"), fallback: load_fallbacks(settings)?, xudp: XudpSessions::default() })
+        Ok(Self { masks, node: node.clone(), entries: Mutex::new(BTreeMap::new()), allow_vision, fallback: load_fallbacks(settings)?, xudp: XudpSessions::default() })
     }
-
-    fn allows(&self, peer: SocketAddr) -> bool { self.allow_plain || kerlico_vless::private_peer(peer.ip()) }
 
     fn revoke(&self, account: &Account) {
         // Serialize with XUDP attachment. A carrier authenticated just before
@@ -734,93 +725,45 @@ pub fn listen(
     bind: &ListenAddr,
     settings: &Settings,
 ) -> Result<Box<dyn Accept>, OpenError> {
-    let decryption = settings.text("decryption")?;
-    let native = if decryption == "none" {
-        None
-    } else {
-        Some(server_key(decryption).ok_or(OpenError::Settings)?)
-    };
-    if native.is_some() && (settings.text("fallback").is_ok() || settings.text("fallbacks").is_ok()) {
+    if settings.text("decryption")? != "none" {
         return Err(OpenError::Settings);
     }
     let network = match settings.text("network").unwrap_or("tcp") {
-        "kcp" => "mkcp", "websocket" => "ws", "splithttp" => "xhttp", network => network,
-    };
-    if network == "xdrive" { return listen_xdrive(tag, settings, native); }
-    if network == "hysteria" { return listen_hysteria(tag, bind, settings, native); }
-    if network == "mkcp" {
-        return listen_kcp(tag, bind, settings, native);
-    }
-    if network == "xhttp" {
-        return listen_xhttp(tag, bind, settings, native);
-    }
-    let raw_http = if matches!(network, "tcp" | "raw") {
-        RawHttpConfig::parse(settings.text("header").ok()).map_err(|_| OpenError::Settings)?.map(Arc::new)
-    } else {
-        None
-    };
-    let upgrade = match network {
-        "tcp" | "raw" | "grpc" | "http" => None,
-        "httpupgrade" | "ws" => Some(Arc::new(UpgradeConfig::new(
-            network == "ws",
-            settings.text("path").unwrap_or("/"),
-            settings.text("host").unwrap_or_default(),
-            "",
-            settings.text("headers").ok(),
-        ).map_err(|_| OpenError::Settings)?)),
+        "tcp" | "raw" => "tcp",
+        "xhttp" | "splithttp" => "xhttp",
         _ => return Err(OpenError::Settings),
     };
-    let grpc = if network == "grpc" {
-        Some(GrpcCfg {
-            paths: vec![grpc_path(settings.text("serviceName").unwrap_or(""), false), grpc_path(settings.text("serviceName").unwrap_or(""), true)],
-            options: kerlico_vless::GrpcOptions::parse(|name| settings.text(name).ok(), true).map_err(|_| OpenError::Settings)?,
-        })
-    } else {
-        None
+    if settings.text("security") != Ok("reality") {
+        return Err(OpenError::Settings);
+    }
+    let node_flow = match settings.text("flow") {
+        Err(_) | Ok("") => "",
+        Ok(flow) => known_flow(flow)?,
     };
-    let http = if network == "http" {
-        Some(HttpCfg {
-            path: normalize_path(settings.text("path").unwrap_or("/")),
-            host: settings.text("host").unwrap_or("").to_string(),
-            method: settings.text("method").unwrap_or("POST").to_string(),
-        })
-    } else {
-        None
-    };
-    let reality = if settings.text("security").ok() == Some("reality") {
-        if !matches!(network, "tcp" | "raw" | "grpc") {
+    if network == "xhttp" {
+        if !node_flow.is_empty() {
             return Err(OpenError::Settings);
         }
-        Some(reality_config(settings)?)
-    } else {
-        None
-    };
-    let tls = match settings.text("security") {
-        Err(_) | Ok("none") | Ok("reality") => None,
-        Ok("tls") => Some(tls_server_config(settings, &alpn(settings))?),
-        Ok(_) => return Err(OpenError::Settings),
-    };
-    let default_flow = match settings.text("flow") {
-        Err(_) => String::new(),
-        Ok(flow) => known_flow(flow)?.to_string(),
-    };
+        return listen_xhttp(tag, bind, settings);
+    }
+    if node_flow != "xtls-rprx-vision" {
+        return Err(OpenError::Settings);
+    }
+    let reality = reality_config(settings)?;
+    let default_flow = "xtls-rprx-vision".to_string();
     let fallback = if settings.text("fallback").is_ok() || settings.text("fallbacks").is_ok() {
-        if native.is_some() {
-            return Err(OpenError::Settings);
-        }
         load_fallbacks(settings)?
     } else {
         FallbackSet::empty()
     };
     let listener = bind_tcp(bind.socket_addr(), settings).map_err(|_| OpenError::Transport)?;
     listener.set_nonblocking(false).ok();
-    let accounts = Arc::new(Users::new(native, settings, tag)?);
+    let accounts = Arc::new(Users::new(settings, tag, true)?);
     let (ready_tx, ready_rx) = dispatch::channel(settings.dispatch_wake());
     let shared = Arc::clone(&accounts);
     let sockopt = kerlico_vless::socket::SocketOptions::parse(settings.text("sockopt").ok()).map_err(|_| OpenError::Settings)?;
     let accept_proxy = settings.text("acceptProxyProtocol").ok() == Some("true") || sockopt.accept_proxy_protocol;
-    let forwarded_for = sockopt.trusted_forwarded_for;
-    let front = Front { tls, upgrade, raw_http, grpc, http, fallback, reality, accept_proxy, forwarded_for };
+    let front = Front { fallback, reality, accept_proxy };
     thread::spawn(move || accept_loop(listener, shared, ready_tx, front));
     Ok(Box::new(VlessInbound {
         tag: tag.clone(),
@@ -830,269 +773,23 @@ pub fn listen(
     }))
 }
 
-fn listen_xdrive(tag: &NodeTag, settings: &Settings, native: Option<Decryption>) -> Result<Box<dyn Accept>, OpenError> {
-    if native.is_none() || !settings.text("flow").unwrap_or("").is_empty() || settings.text("security").ok() == Some("reality") { return Err(OpenError::Settings); }
-    let drive = if let Ok(config) = settings.text("xdriveSettings") {
-        let tls_options = tls_options(settings, &alpn(settings))?;
-        let security = settings.text("security").ok() == Some("tls");
-        let options = kerlico_vless::xdrive::XdriveHttpOptions {
-            tls: if security { Some(kerlico_vless::advanced_client_config(&tls_options).map_err(|_| OpenError::Settings)?) } else { None },
-            quic: if security && tls_options.alpn == ["h3"] {
-                let masks = final_masks(settings)?;
-                let quic = kerlico_vless::QuicOptions::parse(masks.quic_params()).map_err(|_| OpenError::Settings)?;
-                Some(kerlico_vless::advanced_quic_client_config(&tls_options, quic.chrome_parrot(true)).map_err(|_| OpenError::Settings)?)
-            } else { None },
-            masks: final_masks(settings)?,
-            server_name: settings.text("serverName").ok().map(str::to_string),
-            connect_to: settings.text("storageAddress").ok().map(|address| (address.to_string(), settings.text("storagePort").unwrap_or("0").parse().unwrap_or(0))),
-        };
-        kerlico_vless::xdrive::Xdrive::new(config, options)
-    } else if settings.text("service").ok() == Some("local") {
-        kerlico_vless::xdrive::Xdrive::local(settings.text("remoteFolder")?)
-    } else { return Err(OpenError::Settings); }.map_err(|_| OpenError::Settings)?;
-    let mut listener = drive.listen().map_err(|_| OpenError::Transport)?;
-    let accounts = Arc::new(Users::new(native, settings, tag)?);
-    let (ready_tx, ready_rx) = dispatch::channel(settings.dispatch_wake());
-    let shared = accounts.clone();
-    thread::spawn(move || loop {
-        let Ok((read, write)) = listener.accept() else { thread::sleep(Duration::from_millis(100)); continue; };
-        let accounts = shared.clone();
-        let ready_tx = ready_tx.clone();
-        thread::spawn(move || {
-            if let Some(ready) = handshake(Link::XdriveRead(read), Link::XdriveWrite(write), &accounts, &ready_tx, FallbackSet::empty(), Vec::new(), Arrival::bare(SocketAddr::from(([127,0,0,1], 0)))) {
-                ready_tx.send(ready).ok();
-            }
-        });
-    });
-    Ok(Box::new(VlessInbound { tag: tag.clone(), default_flow: String::new(), accounts, ready_rx }))
-}
-
-fn listen_hysteria(tag: &NodeTag, bind: &ListenAddr, settings: &Settings, native: Option<Decryption>) -> Result<Box<dyn Accept>, OpenError> {
-    if settings.text("security").ok() != Some("tls") || settings.text("version").unwrap_or("2") != "2" { return Err(OpenError::Settings); }
-    let config = quic_tls_server_config(settings)?;
-    let accounts = Arc::new(Users::new(native, settings, tag)?);
-    let mut masquerade = kerlico_vless::HysteriaMasquerade::parse(settings.text("masquerade").ok()).map_err(|_| OpenError::Settings)?;
-    if let Some(network) = accounts.masks.network() { masquerade = masquerade.with_dialer(network.masquerade_dialer()); }
-    let listener = kerlico_vless::HysteriaListener::bind_crypto_with_masquerade(bind.socket_addr(), config, settings.text("auth")?, &accounts.masks, masquerade).map_err(|_| OpenError::Transport)?;
-    let (ready_tx, ready_rx) = dispatch::channel(settings.dispatch_wake());
-    let shared = accounts.clone();
-    let default_flow = known_flow(settings.text("flow").unwrap_or(""))?.to_string();
-    thread::spawn(move || loop {
-        let Ok((peer, read, write)) = listener.accept() else { break; };
-        let accounts = shared.clone();
-        let ready_tx = ready_tx.clone();
-        thread::spawn(move || {
-            if let Some(ready) = handshake(Link::HysteriaRead(read), Link::HysteriaWrite(write), &accounts, &ready_tx, FallbackSet::empty(), Vec::new(), Arrival::bare(peer)) {
-                ready_tx.send(ready).ok();
-            }
-        });
-    });
-    Ok(Box::new(VlessInbound { tag: tag.clone(), default_flow, accounts, ready_rx }))
-}
-
-fn listen_kcp(tag: &NodeTag, bind: &ListenAddr, settings: &Settings, native: Option<Decryption>) -> Result<Box<dyn Accept>, OpenError> {
-    let tls = match settings.text("security").unwrap_or("none") {
-        "none" => None,
-        "tls" => Some(tls_server_config(settings, &alpn(settings))?),
-        _ => return Err(OpenError::Settings),
-    };
-    let default_flow = match settings.text("flow") {
-        Err(_) => String::new(),
-        Ok(flow) => known_flow(flow)?.to_string(),
-    };
-    let mask = kerlico_vless::kcp_mask(
-        settings.text("header").unwrap_or("none"),
-        settings.text("domain").unwrap_or(""),
-        settings.text("seed").unwrap_or(""),
-    )
-    .ok_or(OpenError::Settings)?;
-    let options = kerlico_vless::KcpOptions::from_settings(|key| settings.text(key).ok())
-        .map_err(|_| OpenError::Settings)?;
-    let accounts = Arc::new(Users::new(native, settings, tag)?);
-    let socket = accounts.masks.udp_server(bind.socket_addr(), |addr| {
-        let socket = kerlico_vless::socket::SocketOptions::parse(settings.text("sockopt").ok())?.open(kerlico_vless::socket::SocketKind::Udp, kerlico_vless::socket::SocketRole::Listener, addr)?;
-        socket.bind(&addr.into())?;
-        let socket: UdpSocket = socket.into();
-        socket.set_read_timeout(Some(options.poll_interval()))?;
-        socket.set_write_timeout(Some(Duration::from_millis(200)))?;
-        Ok(Arc::new(socket))
-    }).map_err(|_| OpenError::Transport)?;
-    let (ready_tx, ready_rx) = dispatch::channel(settings.dispatch_wake());
-    let shared = Arc::clone(&accounts);
-    thread::spawn(move || kcp_loop(socket, shared, ready_tx, mask, tls, options));
-    Ok(Box::new(VlessInbound {
-        tag: tag.clone(),
-        default_flow,
-        accounts,
-        ready_rx,
-    }))
-}
-
-fn kcp_loop(socket: Arc<dyn kerlico_vless::finalmask::PacketIo>, accounts: Arc<Users>, ready_tx: dispatch::Sender<Ready>, mask: kerlico_vless::KcpMask, tls: Option<Arc<kerlico_vless::AdvancedTlsServerConfig>>, options: kerlico_vless::KcpOptions) {
-    let mut lanes: HashMap<(SocketAddr, u16), Arc<KcpLane>> = HashMap::new();
-    let mut buf = [0u8; 65535];
-    let mut timer = std::time::Instant::now();
-    loop {
-        if timer.elapsed() >= options.poll_interval() {
-            timer = std::time::Instant::now();
-            lanes.retain(|_, lane| {
-                let packets = {
-                    let mut session = lane.session.lock().expect("kcp");
-                    if Arc::strong_count(lane) == 1 { session.close(); }
-                    session.poll()
-                };
-                lane.send(packets);
-                let active = !lane.session.lock().expect("kcp").terminated();
-                if !active { lane.cv.notify_all(); }
-                active
-            });
-        }
-        let (n, peer) = match socket.recv_from(&mut buf) {
-            Ok(value) => value,
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
-            Err(_) => break,
-        };
-        if !accounts.allow_plain && (!accounts.masks.preserves_peer_address() || !kerlico_vless::private_peer(peer.ip())) { continue; }
-        let Some(plain) = mask.open(&buf[..n]) else { continue; };
-        if plain.len() < 4 { continue; }
-        let conv = u16::from_be_bytes([plain[0], plain[1]]);
-        if !lanes.contains_key(&(peer, conv)) && (plain.len() < 18 || plain[2] != 1 || plain[3] & 1 != 0) { continue; }
-        let lane = lanes.entry((peer, conv)).or_insert_with(|| {
-            let lane = Arc::new(KcpLane {
-                socket: Arc::clone(&socket), peer,
-                session: Mutex::new(Session::with_options(conv, options)), mask: Mutex::new(mask.clone()),
-                cv: Condvar::new(), timeout_ms: std::sync::atomic::AtomicU64::new(10_000),
-            });
-            let read = Link::Kcp(Arc::clone(&lane));
-            let write = Link::Kcp(Arc::clone(&lane));
-            let accounts = Arc::clone(&accounts);
-            let ready_tx = ready_tx.clone();
-            let tls = tls.clone();
-            thread::spawn(move || {
-                let (read, write) = if let Some(tls) = tls {
-                    let Ok((read, write)) = kerlico_vless::accept_advanced_tls_over(Box::new(read), Box::new(write), tls) else { return; };
-                    (Link::TlsRead(Box::new(read)), Link::TlsWrite(Box::new(write)))
-                } else { (read, write) };
-                if let Some(ready) = handshake(read, write, &accounts, &ready_tx, FallbackSet::empty(), Vec::new(), Arrival::bare(peer)) {
-                    ready_tx.send(ready).ok();
-                }
-            });
-            lane
-        });
-        let replies = lane.session.lock().expect("kcp").input(&plain);
-        lane.send(replies);
-        lane.cv.notify_all();
-    }
-}
-
-struct KcpLane {
-    socket: Arc<dyn kerlico_vless::finalmask::PacketIo>,
-    peer: SocketAddr,
-    session: Mutex<Session>,
-    mask: Mutex<kerlico_vless::KcpMask>,
-    cv: Condvar,
-    timeout_ms: std::sync::atomic::AtomicU64,
-}
-
-impl KcpLane {
-    fn send(&self, packets: Vec<Vec<u8>>) {
-        for packet in packets {
-            let dressed = self.mask.lock().expect("kcp").seal(&packet);
-            if let Err(error) = self.socket.send_to(&dressed, self.peer) {
-                if !matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) {
-                    self.session.lock().expect("kcp").abort();
-                    self.cv.notify_all();
-                    break;
-                }
-            }
-        }
-    }
-
-    fn pull(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() { return Ok(0); }
-        let deadline = std::time::Instant::now() + Duration::from_millis(self.timeout_ms.load(std::sync::atomic::Ordering::Relaxed));
-        let mut session = self.session.lock().expect("kcp");
-        loop {
-            let n = session.read(buf);
-            if n > 0 { return Ok(n); }
-            if session.read_closed() { return Ok(0); }
-            let wait = deadline.saturating_duration_since(std::time::Instant::now());
-            if wait.is_zero() { return Err(std::io::ErrorKind::WouldBlock.into()); }
-            session = self.cv.wait_timeout(session, wait).expect("kcp").0;
-        }
-    }
-
-    fn push(&self, buf: &[u8]) -> std::io::Result<usize> {
-        if buf.is_empty() { return Ok(0); }
-        let deadline = std::time::Instant::now() + Duration::from_millis(self.timeout_ms.load(std::sync::atomic::Ordering::Relaxed));
-        let mut session = self.session.lock().expect("kcp");
-        loop {
-            if session.write_closed() { return Err(std::io::ErrorKind::BrokenPipe.into()); }
-            let (accepted, packets) = session.write(buf);
-            if accepted != 0 {
-                drop(session);
-                self.send(packets);
-                return Ok(accepted);
-            }
-            if !packets.is_empty() {
-                drop(session);
-                self.send(packets);
-                session = self.session.lock().expect("kcp");
-                continue;
-            }
-            let wait = deadline.saturating_duration_since(std::time::Instant::now());
-            if wait.is_zero() { return Err(std::io::ErrorKind::WouldBlock.into()); }
-            session = self.cv.wait_timeout(session, wait).expect("kcp").0;
-        }
-    }
-}
-
 fn listen_xhttp(
     tag: &NodeTag,
     bind: &ListenAddr,
     settings: &Settings,
-    native: Option<Decryption>,
 ) -> Result<Box<dyn Accept>, OpenError> {
-    let default_flow = match settings.text("flow") {
-        Err(_) => String::new(),
-        Ok(flow) => known_flow(flow)?.to_owned(),
-    };
     let config = Arc::new(
         XhttpConfig::from_settings(|key| settings.text(key).ok())
             .map_err(|_| OpenError::Settings)?,
     );
-    let reality = if settings.text("security").ok() == Some("reality") {
-        Some(reality_config(settings)?)
-    } else {
-        None
-    };
-    let tls = match settings.text("security") {
-        Err(_) | Ok("none") | Ok("reality") => None,
-        Ok("tls") => {
-            let mut names = alpn(settings);
-            if names.is_empty() {
-                names.push("h2".to_owned());
-            }
-            Some(
-                tls_server_config(settings, &names)?,
-            )
-        }
-        Ok(_) => return Err(OpenError::Settings),
-    };
-    let accounts = Arc::new(Users::new(native, settings, tag)?);
+    let reality = reality_config(settings)?;
+    let accounts = Arc::new(Users::new(settings, tag, false)?);
     let (ready_tx, ready_rx) = dispatch::channel(settings.dispatch_wake());
-    let h3 = tls.is_some() && alpn(settings) == ["h3"];
-    let h2 = if h3 {
-        H2Serve::default()
+    let h2 = if config.h2_params().is_empty() {
+        H2Serve { limits: kerlico_vless::H2Params::default().limits(config.max_header_bytes() as u32 + 320) }
     } else {
-        // Go's HTTP/1 limit becomes a header-list size with 32 bytes of overhead for ten typical fields.
-        let header_list = config.max_header_bytes() as u32 + 320;
-        let params = if config.h2_params().is_empty() {
-            kerlico_vless::H2Params::default()
-        } else {
-            kerlico_vless::H2Params::parse(config.h2_params()).map_err(|_| OpenError::Settings)?
-        };
-        H2Serve { limits: params.limits(header_list), permit_prohibited_ciphers: params.permit_prohibited_ciphers }
+        let params = kerlico_vless::H2Params::parse(config.h2_params()).map_err(|_| OpenError::Settings)?;
+        H2Serve { limits: params.limits(config.max_header_bytes() as u32 + 320) }
     };
     let shared = Arc::new(XhttpListener {
         accounts: accounts.clone(),
@@ -1102,28 +799,12 @@ fn listen_xhttp(
         forwarded_for: kerlico_vless::TrustedForwardedFor::from_sockopt(settings.text("sockopt").ok()).map_err(|_| OpenError::Settings)?,
         sessions: Mutex::new(HashMap::new()),
     });
-    if h3 {
-        let listener = kerlico_vless::H3Listener::bind_crypto_masked(
-            bind.socket_addr(),
-            quic_tls_server_config(settings)?,
-            shared.config.max_header_bytes() as u64,
-            &shared.accounts.masks,
-        )
-        .map_err(|_| OpenError::Transport)?;
-        thread::spawn(move || {
-            while let Ok((peer, stream)) = listener.accept() {
-                let shared = shared.clone();
-                thread::spawn(move || shared.serve_stream(HttpStream::H3(Box::new(stream)), peer));
-            }
-        });
-    } else {
-        let listener = bind_tcp(bind.socket_addr(), settings).map_err(|_| OpenError::Transport)?;
-        let accept_proxy = settings.text("acceptProxyProtocol").ok() == Some("true") || kerlico_vless::socket::SocketOptions::parse(settings.text("sockopt").ok()).map_err(|_| OpenError::Settings)?.accept_proxy_protocol;
-        thread::spawn(move || xhttp_loop(listener, shared, reality, tls, accept_proxy));
-    }
+    let listener = bind_tcp(bind.socket_addr(), settings).map_err(|_| OpenError::Transport)?;
+    let accept_proxy = settings.text("acceptProxyProtocol").ok() == Some("true") || kerlico_vless::socket::SocketOptions::parse(settings.text("sockopt").ok()).map_err(|_| OpenError::Settings)?.accept_proxy_protocol;
+    thread::spawn(move || xhttp_loop(listener, shared, reality, accept_proxy));
     Ok(Box::new(VlessInbound {
         tag: tag.clone(),
-        default_flow,
+        default_flow: String::new(),
         accounts,
         ready_rx,
     }))
@@ -1132,24 +813,19 @@ fn listen_xhttp(
 fn xhttp_loop(
     listener: TcpListener,
     shared: Arc<XhttpListener>,
-    reality: Option<RealityConfig>,
-    tls: Option<Arc<kerlico_vless::AdvancedTlsServerConfig>>,
+    reality: RealityConfig,
     accept_proxy: bool,
 ) {
     while let Ok((mut socket, peer)) = listener.accept() {
-        if !shared.accounts.allows(peer) {
-            continue;
-        }
         let shared = shared.clone();
         let reality = reality.clone();
-        let tls = tls.clone();
         thread::spawn(move || {
             let peer = if accept_proxy {
                 socket.set_read_timeout(Some(Duration::from_secs(10))).ok();
                 let local = socket.local_addr().ok();
                 match kerlico_vless::accept_proxy(&mut socket, peer, local) { Ok((peer, _)) => peer, Err(_) => return }
             } else { peer };
-            let _ = xhttp_connection(socket, peer, shared, reality, tls);
+            let _ = xhttp_connection(socket, peer, shared, reality);
         });
     }
 }
@@ -1158,8 +834,7 @@ fn xhttp_connection(
     socket: TcpStream,
     peer: SocketAddr,
     shared: Arc<XhttpListener>,
-    reality: Option<RealityConfig>,
-    tls: Option<Arc<kerlico_vless::AdvancedTlsServerConfig>>,
+    reality: RealityConfig,
 ) -> io::Result<()> {
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -1167,81 +842,36 @@ fn xhttp_connection(
     let timers = socket.try_clone()?;
     let local = socket.local_addr().ok();
     let (read, write) = tcp_pair(socket, &shared.accounts.masks, peer, local)?;
-    let mut tls_security = None;
-    let mut socket = if let Some(config) = tls {
-        let (read, write) = kerlico_vless::accept_advanced_tls_over(Box::new(read), Box::new(write), config)?;
-        tls_security = Some(read.h2_security());
-        Xpipe { read: Link::TlsRead(Box::new(read)), write: Link::TlsWrite(Box::new(write)) }
-    } else if let Some(config) = reality {
-        let connection = open_reality(read, write, &config, &shared.ready, peer, local).ok_or_else(|| io::Error::other("XHTTP REALITY handshake"))?;
-        let (read, write) = connection.into_halves();
-        Xpipe { read: Link::RealityRead(read), write: Link::RealityWrite(write) }
-    } else { Xpipe { read, write } };
+    let connection = open_reality(read, write, &reality, &shared.ready, peer, local).ok_or_else(|| io::Error::other("XHTTP REALITY handshake"))?;
+    let (read, write) = connection.into_halves();
+    let mut socket = Xpipe { read: Link::RealityRead(read), write: Link::RealityWrite(write) };
 
-    let mut prefix = vec![0; 4];
+    let mut prefix = [0; HTTP2_PREFACE.len()];
     socket.read_exact(&mut prefix)?;
-    if prefix == b"PRI " {
-        prefix.resize(HTTP2_PREFACE.len(), 0);
-        socket.read_exact(&mut prefix[4..])?;
-        if prefix == HTTP2_PREFACE {
-            let limits = shared.h2.limits;
-            if let Some((old, cipher)) = tls_security {
-                if let Some(reason) = kerlico_vless::h2_tls_rejection(old, cipher, shared.h2.permit_prohibited_ciphers) {
-                    socket.write_all(&kerlico_vless::goaway_frame(kerlico_vless::INADEQUATE_SECURITY, &reason))?;
-                    socket.flush()?;
-                    return Err(io::Error::other(reason));
-                }
+    if prefix != HTTP2_PREFACE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "XHTTP requires an HTTP/2 preface"));
+    }
+    let limits = shared.h2.limits;
+    if let Some(after) = limits.ping_after {
+        let tick = after.min(limits.ping_timeout) / 4;
+        timers.set_read_timeout(Some(tick.clamp(Duration::from_millis(5), Duration::from_secs(10))))?;
+    }
+    if let Some(timeout) = limits.write_timeout {
+        timers.set_write_timeout(Some(timeout))?;
+    }
+    let (read, write) = socket.split()?;
+    let conn = kerlico_vless::H2Conn::serve_with_limits(read, write, limits, move || {
+        let _ = timers.shutdown(std::net::Shutdown::Both);
+    })?;
+    loop {
+        match conn.accept() {
+            Ok(stream) => {
+                let shared = shared.clone();
+                thread::spawn(move || shared.serve_stream(HttpStream(stream), peer));
             }
-            if let Some(after) = limits.ping_after {
-                let tick = after.min(limits.ping_timeout) / 4;
-                timers.set_read_timeout(Some(tick.clamp(Duration::from_millis(5), Duration::from_secs(10))))?;
-            }
-            if let Some(timeout) = limits.write_timeout {
-                timers.set_write_timeout(Some(timeout))?;
-            }
-            let (read, write) = socket.split()?;
-            let conn = kerlico_vless::H2Conn::serve_with_limits(read, write, limits, move || {
-                let _ = timers.shutdown(std::net::Shutdown::Both);
-            })?;
-            loop {
-                match conn.accept() {
-                    Ok(stream) => {
-                        let shared = shared.clone();
-                        thread::spawn(move || shared.serve_stream(HttpStream::H2(stream), peer));
-                    }
-                    Err(error) if xhttp_retryable(&error) => {}
-                    Err(error) => return Err(error),
-                }
-            }
+            Err(error) if xhttp_retryable(&error) => {}
+            Err(error) => return Err(error),
         }
-    }
-    shared.serve_h1(socket, prefix, peer)
-}
-
-struct Lead<T> {
-    lead: Vec<u8>,
-    inner: T,
-}
-
-impl<T: Read> Read for Lead<T> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if !self.lead.is_empty() {
-            let n = self.lead.len().min(buf.len());
-            buf[..n].copy_from_slice(&self.lead[..n]);
-            self.lead.drain(..n);
-            return Ok(n);
-        }
-        self.inner.read(buf)
-    }
-}
-
-impl<T: Write> Write for Lead<T> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
     }
 }
 
@@ -1281,7 +911,6 @@ fn open_reality(read: Link, write: Link, config: &RealityConfig, ready: &dispatc
 #[derive(Default)]
 struct H2Serve {
     limits: kerlico_vless::H2Limits,
-    permit_prohibited_ciphers: bool,
 }
 
 struct XhttpListener {
@@ -1361,137 +990,6 @@ impl XhttpListener {
             200
         } else {
             409
-        }
-    }
-
-    fn serve_h1(&self, mut socket: Xpipe, mut prefix: Vec<u8>, peer: SocketAddr) -> io::Result<()> {
-        loop {
-            let mut lead = Lead {
-                lead: prefix,
-                inner: socket,
-            };
-            let limit = self.config.max_header_bytes().saturating_add(4096);
-            let mut head = read_http_head_with_limit(&mut lead, limit)?;
-            head.rest.extend(lead.lead);
-            socket = lead.inner;
-            if !self.config.host().is_empty() && !host_matches(&head.host, self.config.host()) {
-                return write_xhttp_response(&mut socket, 404, &[("connection", "close")], false);
-            }
-            let kind = match self
-                .config
-                .classify(&head.method, &head.target, |name| head.header(name))
-            {
-                Ok(kind) => kind,
-                Err(error) => {
-                    return write_xhttp_response(
-                        &mut socket,
-                        xhttp_error_status(&error),
-                        &[("connection", "close")],
-                        false,
-                    )
-                }
-            };
-            let peer = self.forwarded_for.peer(peer, |name| head.header(name));
-            let mut headers = self
-                .config
-                .response_headers(&kind, &head.method, |name| head.header(name))?;
-            let close = head.header("connection").is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
-            }) || head.chunked
-                || !matches!(
-                    kind,
-                    XhttpRequestKind::PacketUp { .. } | XhttpRequestKind::Preflight
-                );
-            if close {
-                headers.push(("connection".to_owned(), "close".to_owned()));
-            }
-            let headers = xhttp_header_pairs(&headers);
-            let length = head.length.unwrap_or(0);
-            match kind {
-                XhttpRequestKind::StreamOne => {
-                    write_xhttp_response(&mut socket, 200, &headers, true)?;
-                    let (read, write) = socket.split()?;
-                    let reader = xhttp_h1_body(read, &mut head);
-                    let pair = Arc::new(ChunkPair::with_reader(reader, write));
-                    self.handoff(Link::Chunks(pair.clone()), Link::Chunks(pair), peer);
-                    return Ok(());
-                }
-                XhttpRequestKind::Download { session } => {
-                    let Some(lane) = self.lane(session, true) else {
-                        return write_xhttp_response(&mut socket, 409, &headers, false);
-                    };
-                    write_xhttp_response(&mut socket, 200, &headers, true)?;
-                    self.download(lane, XhttpWriter::new(Box::new(socket), true), peer);
-                    return Ok(());
-                }
-                XhttpRequestKind::StreamUp { session } => {
-                    let lane = self.lane(session, false).expect("XHTTP upload lane");
-                    let mut input = lane.input.lock().expect("XHTTP upload");
-                    if input.stream.is_some() || input.packet_mode {
-                        return write_xhttp_response(&mut socket, 409, &headers, false);
-                    }
-                    let reply_body = head.method != "HEAD";
-                    let keepalive = reply_body
-                        && (self.config.obfs_padding()
-                            || head
-                                .header("referer")
-                                .is_some_and(|value| !value.is_empty()));
-                    write_xhttp_response(&mut socket, 200, &headers, reply_body)?;
-                    let (read, write) = socket.split()?;
-                    input.stream = Some(self.stream_up(
-                        xhttp_h1_body(read, &mut head),
-                        XhttpWriter::new(Box::new(write), reply_body),
-                        keepalive,
-                    ));
-                    lane.arrived.notify_all();
-                    return Ok(());
-                }
-                XhttpRequestKind::PacketUp { session, seq } => {
-                    let limit = self.config.packet_limit();
-                    if length > limit {
-                        return write_xhttp_response(&mut socket, 413, &headers, false);
-                    }
-                    if head
-                        .header("expect")
-                        .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
-                    {
-                        socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-                    }
-                    if head.chunked {
-                        let (read, mut write) = socket.split()?;
-                        let body = xhttp_packet_body(xhttp_h1_body(read, &mut head), limit);
-                        let status = self.packet(session, seq, body, |name| head.header(name));
-                        return write_xhttp_response(&mut write, status, &headers, false);
-                    }
-                    let mut body = std::mem::take(&mut head.rest);
-                    prefix = body.split_off(body.len().min(length));
-                    let missing = (length - body.len()) as u64;
-                    if Read::by_ref(&mut socket)
-                        .take(missing)
-                        .read_to_end(&mut body)? as u64
-                        != missing
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "XHTTP packet body",
-                        ));
-                    }
-                    let status = self.packet(session, seq, Ok(body), |name| head.header(name));
-                    write_xhttp_response(&mut socket, status, &headers, false)?;
-                }
-                XhttpRequestKind::Preflight => {
-                    if head.chunked || length != 0 {
-                        return write_xhttp_response(&mut socket, 200, &headers, false);
-                    }
-                    prefix = std::mem::take(&mut head.rest);
-                    write_xhttp_response(&mut socket, 200, &headers, false)?;
-                }
-            }
-            if close {
-                return Ok(());
-            }
         }
     }
 
@@ -1626,15 +1124,6 @@ fn xhttp_header_pairs(headers: &[(String, String)]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-fn xhttp_h1_body(read: Half, head: &mut HttpHead) -> Box<dyn Read + Send> {
-    let lead = std::mem::take(&mut head.rest);
-    if head.chunked {
-        Box::new(ChunkReader::new(read, lead))
-    } else {
-        Box::new(Lead { inner: read, lead }.take(head.length.unwrap_or(0) as u64))
-    }
-}
-
 fn xhttp_packet_body(read: impl Read, limit: usize) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     read.take(limit.saturating_add(1) as u64)
@@ -1750,30 +1239,8 @@ impl XhttpLane {
     }
 }
 
-fn tls_server_config(settings: &Settings, names: &[String]) -> Result<Arc<kerlico_vless::AdvancedTlsServerConfig>, OpenError> {
-    let options = tls_options(settings, names)?;
-    kerlico_vless::advanced_server_config(&options).map_err(|_| OpenError::Settings)
-}
-
-fn quic_tls_server_config(settings: &Settings) -> Result<kerlico_vless::QuicServerCrypto, OpenError> {
-    let options = tls_options(settings, &["h3".into()])?;
-    kerlico_vless::advanced_quic_server_config(&options).map_err(|_| OpenError::Settings)
-}
-
-fn tls_options(settings: &Settings, names: &[String]) -> Result<kerlico_vless::AdvancedTlsOptions, OpenError> {
-    let mut options = kerlico_vless::AdvancedTlsOptions::from_settings(|key| settings.text(key).ok(), names.to_vec()).map_err(|_| OpenError::Settings)?;
-    options.network_provider = settings.runtime().map(|context| kerlico_vless::runtime::owner_tls(context).network.clone());
-    Ok(options)
-}
-
 fn final_masks(settings: &Settings) -> Result<kerlico_vless::finalmask::FinalMask, OpenError> {
-    let provider = settings.runtime().map(|context| kerlico_vless::runtime::owner_tls(context).network.clone());
-    let masks = kerlico_vless::runtime::parse_finalmask(settings.text("finalmask").unwrap_or("{}"), settings.runtime(), provider).map_err(|_| OpenError::Settings)?;
-    let options = kerlico_vless::socket::SocketOptions::parse(settings.text("sockopt").ok()).map_err(|_| OpenError::Settings)?;
-    Ok(match settings.runtime() {
-        Some(context) => masks.with_network(Arc::new(kerlico_vless::runtime::CarrierNetwork::new(context.network.clone(), options))),
-        None => masks,
-    })
+    kerlico_vless::runtime::parse_finalmask(settings.text("finalmask").unwrap_or("{}"), settings.runtime()).map_err(|_| OpenError::Settings)
 }
 
 fn known_flow(flow: &str) -> Result<&str, OpenError> {
@@ -1883,31 +1350,12 @@ impl Accept for VlessInbound {
     }
 }
 
-#[derive(Clone)]
-struct GrpcCfg {
-    paths: Vec<String>,
-    options: kerlico_vless::GrpcOptions,
-}
-
-#[derive(Clone)]
-struct HttpCfg {
-    path: String,
-    host: String,
-    method: String,
-}
-
 /// The layers a TCP inbound's connections pass through before VLESS. Each connection takes a copy.
 #[derive(Clone)]
 struct Front {
-    tls: Option<Arc<kerlico_vless::AdvancedTlsServerConfig>>,
-    upgrade: Option<Arc<UpgradeConfig>>,
-    raw_http: Option<Arc<RawHttpConfig>>,
-    grpc: Option<GrpcCfg>,
-    http: Option<HttpCfg>,
     fallback: FallbackSet,
-    reality: Option<RealityConfig>,
+    reality: RealityConfig,
     accept_proxy: bool,
-    forwarded_for: kerlico_vless::TrustedForwardedFor,
 }
 
 fn accept_loop(listener: TcpListener, accounts: Arc<Users>, ready_tx: dispatch::Sender<Ready>, front: Front) {
@@ -1915,85 +1363,24 @@ fn accept_loop(listener: TcpListener, accounts: Arc<Users>, ready_tx: dispatch::
         let Ok((mut socket, peer)) = listener.accept() else {
             break;
         };
-        if !accounts.allows(peer) { continue; }
         let local = socket.local_addr().ok();
         let accounts = Arc::clone(&accounts);
         let ready_tx = ready_tx.clone();
-        let Front { tls, upgrade, raw_http, grpc, http, fallback, reality, accept_proxy, forwarded_for } = front.clone();
+        let Front { fallback, reality, accept_proxy } = front.clone();
         thread::spawn(move || {
             let ready = (|| {
                 socket.set_nodelay(true).ok();
                 socket.set_read_timeout(Some(Duration::from_secs(10))).ok();
                 socket.set_write_timeout(Some(Duration::from_secs(10))).ok();
                 let (peer, local) = if accept_proxy { kerlico_vless::accept_proxy(&mut socket, peer, local).ok()? } else { (peer, local) };
-                let mut seen_name = String::new();
-                let mut seen_alpn = String::new();
                 let (read, write) = tcp_pair(socket, &accounts.masks, peer, local).ok()?;
-                let (mut read, mut write) = if let Some(config) = tls {
-                    let (read, write) = kerlico_vless::accept_advanced_tls_over(Box::new(read), Box::new(write), config).ok()?;
-                    (seen_name, seen_alpn) = read.identity();
-                    (Link::TlsRead(Box::new(read)), Link::TlsWrite(Box::new(write)))
-                } else { (read, write) };
-                if let Some(config) = reality {
-                    let app = match accept_reality(read, write, &config, &fallback, peer, local) {
-                        Ok(app) => app,
-                        Err(handoff) => return handoff.map(|ready| *ready),
-                    };
-                    (seen_name, seen_alpn) = (app.name, app.alpn);
-                    read = Link::RealityRead(app.read);
-                    write = Link::RealityWrite(app.write);
-                }
-                if let Some(cfg) = grpc {
-                    if !seen_alpn.is_empty() && seen_alpn != "h2" {
-                        return None;
-                    }
-                    read.set_timeout(Duration::from_millis(200));
-                    write.set_timeout(Duration::from_millis(200));
-                    let connection = GrpcConnection::serve_with(read, write, cfg.options).ok()?;
-                    let paths = cfg.paths.iter().map(String::as_str).collect::<Vec<_>>();
-                    while let Ok(stream) = connection.accept(&paths) {
-                        let peer = forwarded_for.peer(peer, |name| stream.header(name));
-                        let stream = Arc::new(stream);
-                        let read = Link::Grpc(Arc::clone(&stream));
-                        let write = Link::Grpc(stream);
-                        let accounts = Arc::clone(&accounts);
-                        let ready_tx = ready_tx.clone();
-                        let (fallback, name, alpn) = (fallback.clone(), seen_name.clone(), seen_alpn.clone());
-                        thread::spawn(move || {
-                            if let Some(ready) = handshake(read, write, &accounts, &ready_tx, fallback, Vec::new(), Arrival { peer, local, name, alpn }) {
-                                let _ = ready_tx.send(ready);
-                            }
-                        });
-                    }
-                    return None;
-                }
-                let (prelude, peer) = match &upgrade {
-                    Some(cfg) => {
-                        read.set_timeout(Duration::from_secs(4));
-                        let (rest, early, head) = cfg.accept(&mut read, &mut write).ok()?;
-                        let peer = forwarded_for.peer(peer, |name| kerlico_vless::header_value(&head, name));
-                        ((rest, early), peer)
-                    }
-                    None => ((Vec::new(), Vec::new()), peer),
+                let app = match accept_reality(read, write, &reality, &fallback, peer, local) {
+                    Ok(app) => app,
+                    Err(handoff) => return handoff.map(|ready| *ready),
                 };
-                let websocket = upgrade.as_ref().is_some_and(|cfg| cfg.websocket());
-                let (read, write, prelude) = if let Some(cfg) = raw_http {
-                    let (read, write) = cfg.accept(Box::new(read), Box::new(write)).ok()?;
-                    (Link::HttpPrefaceRead(Box::new(read)), Link::RawHttpWrite(Box::new(write)), Vec::new())
-                } else if let Some(cfg) = http {
-                    let session = HttpIo::accept(Link::Duplex(Box::new(read), Box::new(write)), &cfg.path, &cfg.host, &cfg.method).ok()?;
-                    let shared = Arc::new(session.into_shared(split_duplex));
-                    (Link::Http(shared.clone()), Link::Http(shared), Vec::new())
-                } else if websocket {
-                    let (read, write) = kerlico_vless::websocket_pair(Box::new(read), Box::new(write), true, false, &prelude.0).ok()?;
-                    (Link::WsRead(Box::new(read)), Link::WsWrite(Box::new(write)), prelude.1)
-                } else if upgrade.is_some() {
-                    let read = HttpPrefaceRead::after_header(Box::new(read), prelude.0);
-                    (Link::HttpPrefaceRead(Box::new(read)), write, Vec::new())
-                } else {
-                    (read, write, prelude.0)
-                };
-                handshake(read, write, &accounts, &ready_tx, fallback, prelude, Arrival { peer, local, name: seen_name, alpn: seen_alpn })
+                let read = Link::RealityRead(app.read);
+                let write = Link::RealityWrite(app.write);
+                handshake(read, write, &accounts, &ready_tx, fallback, Vec::new(), Arrival { peer, local, name: app.name, alpn: app.alpn })
             })();
             if let Some(ready) = ready {
                 let _ = ready_tx.send(ready);
@@ -2004,37 +1391,18 @@ fn accept_loop(listener: TcpListener, accounts: Arc<Users>, ready_tx: dispatch::
 
 enum Link {
     Closed,
-    ReadyTcp(Arc<tokio::net::TcpStream>),
     MaskedRead(kerlico_vless::MaskedRead),
     MaskedWrite(kerlico_vless::MaskedWrite),
-    XdriveRead(kerlico_vless::xdrive::XdriveRead),
-    XdriveWrite(kerlico_vless::xdrive::XdriveWrite),
-    HysteriaRead(kerlico_vless::HysteriaRead),
-    HysteriaWrite(kerlico_vless::HysteriaWrite),
     Tcp(TcpStream),
-    TlsRead(Box<kerlico_vless::AdvancedTlsRead<Box<Link>>>),
-    TlsWrite(Box<kerlico_vless::AdvancedTlsWrite<Box<Link>>>),
-    HttpPrefaceRead(Box<HttpPrefaceRead<Box<Link>>>),
-    RawHttpWrite(Box<RawHttpWrite<Box<Link>>>),
-    WsRead(Box<kerlico_vless::WsRead<Box<Link>, Box<Link>>>),
-    WsWrite(Box<kerlico_vless::WsWrite<Box<Link>>>),
-    Grpc(Arc<GrpcStream<Link>>),
-    Http(Arc<kerlico_vless::SharedHttp<Link, Link>>),
-    Kcp(Arc<KcpLane>),
     Xhttp(Arc<XhttpLane>),
-    Chunks(Arc<ChunkPair>),
     Mux(Arc<MuxLane>),
-    EncRead(Box<EncReader<Box<Link>>>),
-    EncWrite(Box<EncWriter<Box<Link>>>),
     RealityRead(RealityRead),
     RealityWrite(RealityWrite),
     H2(Arc<HttpStream>),
     Vision(Box<kerlico_vless::VisionIo<Link>>),
-    Duplex(Box<Link>, Box<Link>),
     Prefix(Box<Link>, VecDeque<u8>),
     /// The VLESS response not yet sent. Xray's inbound buffers it and flushes it only with the
-    /// first downlink bytes; the Xray HTTPUpgrade client with early data drops bytes that arrive
-    /// together with the 101, so a response sent right after the request desynchronises it.
+    /// first downlink bytes.
     Response(Box<Link>, Vec<u8>),
     LimitedRead(Box<kerlico_vless::RealityRateLimitedRead<Link>>),
     LimitedWrite(Box<kerlico_vless::RealityRateLimitedWrite<Link>>),
@@ -2042,47 +1410,23 @@ enum Link {
 
 type Half = Link;
 
-enum HttpStream {
-    H2(kerlico_vless::H2Stream<Half>),
-    H3(Box<kerlico_vless::H3Stream>),
-}
+struct HttpStream(kerlico_vless::H2Stream<Half>);
 
 impl HttpStream {
     fn header(&self, name: &str) -> Option<String> {
-        match self {
-            Self::H2(io) => io.header(name),
-            Self::H3(io) => io.header(name),
-        }
+        self.0.header(name)
     }
     fn respond(&self, status: u16, headers: &[(&str, &str)], end: bool) -> io::Result<()> {
-        match self {
-            Self::H2(stream) => stream.reply_with(status, headers, end),
-            Self::H3(stream) => {
-                stream.reply_with(status, headers)?;
-                if end {
-                    stream.finish_write()?;
-                }
-                Ok(())
-            }
-        }
+        self.0.reply_with(status, headers, end)
     }
     fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::H2(io) => io.read(buf),
-            Self::H3(io) => (**io).read(buf),
-        }
+        self.0.read(buf)
     }
     fn write(&self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::H2(io) => io.write(buf),
-            Self::H3(io) => (**io).write(buf),
-        }
+        self.0.write(buf)
     }
     fn flush(&self) -> std::io::Result<()> {
-        match self {
-            Self::H2(io) => io.flush(),
-            Self::H3(io) => (**io).flush(),
-        }
+        self.0.flush()
     }
 }
 
@@ -2134,8 +1478,7 @@ impl Link {
 
     fn supports_vision(&self) -> bool {
         match self {
-            Self::EncRead(_) | Self::RealityRead(_) => true,
-            Self::TlsRead(tls) => tls.is_tls13(),
+            Self::RealityRead(_) => true,
             Self::Prefix(inner, _) => inner.supports_vision(),
             _ => false,
         }
@@ -2170,7 +1513,7 @@ impl Link {
 
     fn close_write(&mut self) {
         match self {
-            Self::ReadyTcp(_) | Self::Closed => {}
+            Self::Closed => {}
             Self::Tcp(tcp) => { let _ = tcp.shutdown(std::net::Shutdown::Write); }
             Self::LimitedWrite(link) => link.inner_mut().close_write(),
             _ => {}
@@ -2179,36 +1522,19 @@ impl Link {
 
     fn set_timeout(&mut self, timeout: Duration) {
         match self {
-            Self::ReadyTcp(_) | Self::Closed => {}
+            Self::Closed => {}
             Self::MaskedRead(link) => link.set_timeout(timeout),
             Self::MaskedWrite(link) => link.set_timeout(timeout),
-            Self::XdriveRead(io) => io.set_timeout(Some(timeout)),
-            Self::XdriveWrite(io) => io.set_timeout(Some(timeout)),
-            Self::HysteriaRead(io) => io.set_timeout(timeout),
-            Self::HysteriaWrite(io) => io.set_timeout(timeout),
             Self::Tcp(tcp) => {
                 tcp.set_read_timeout(Some(timeout)).ok();
                 tcp.set_write_timeout(Some(timeout)).ok();
             }
-            Self::TlsRead(tls) => tls.inner_mut().set_timeout(timeout),
-            Self::TlsWrite(tls) => tls.inner_mut().set_timeout(timeout),
-            Self::HttpPrefaceRead(read) => read.inner_mut().set_timeout(timeout),
-            Self::RawHttpWrite(write) => write.inner_mut().set_timeout(timeout),
-            Self::WsRead(ws) => ws.inner_mut().set_timeout(timeout),
-            Self::WsWrite(ws) => ws.map_io(|inner| inner.set_timeout(timeout)),
-            Self::Grpc(grpc) => grpc.set_timeout(timeout),
-            Self::Http(http) => http.map_io(|read| read.set_timeout(timeout), |write| write.set_timeout(timeout)),
-            Self::Kcp(kcp) => kcp.timeout_ms.store(timeout.as_millis() as u64, std::sync::atomic::Ordering::Relaxed),
             Self::Xhttp(_) => {}
-            Self::Chunks(_) => {}
             Self::Mux(_) => {}
-            Self::EncRead(enc) => enc.inner_mut().set_timeout(timeout),
-            Self::EncWrite(enc) => enc.inner_mut().set_timeout(timeout),
             Self::RealityRead(link) => link.wire.inner_mut().set_timeout(timeout),
             Self::RealityWrite(link) => link.0.lock().expect("REALITY writer").inner_mut().set_timeout(timeout),
             Self::H2(_) => {}
             Self::Vision(link) => link.inner_mut().set_timeout(timeout),
-            Self::Duplex(read, write) => { read.set_timeout(timeout); write.set_timeout(timeout); },
             Self::Prefix(inner, _) => inner.set_timeout(timeout),
             Self::Response(inner, _) => inner.set_timeout(timeout),
             Self::LimitedRead(link) => link.inner_mut().set_timeout(timeout),
@@ -2221,32 +1547,15 @@ impl Read for Link {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Closed => Err(io::ErrorKind::BrokenPipe.into()),
-            Self::ReadyTcp(socket) => socket.try_read(buf),
             Self::MaskedRead(link) => link.read(buf),
             Self::MaskedWrite(_) => Err(io::ErrorKind::Unsupported.into()),
-            Self::XdriveRead(io) => io.read(buf),
-            Self::HysteriaRead(io) => io.read(buf),
-            Self::XdriveWrite(_) | Self::HysteriaWrite(_) => Err(std::io::Error::other("write half")),
             Self::Tcp(tcp) => tcp.read(buf),
-            Self::TlsRead(tls) => tls.read(buf),
-            Self::TlsWrite(_) => Err(std::io::Error::other("write half")),
-            Self::HttpPrefaceRead(read) => read.read(buf),
-            Self::RawHttpWrite(_) => Err(std::io::Error::other("write half")),
-            Self::WsRead(ws) => ws.read(buf),
-            Self::WsWrite(_) => Err(std::io::Error::other("write half")),
-            Self::Grpc(grpc) => grpc.read(buf),
-            Self::Http(http) => http.read(buf),
-            Self::Kcp(lane) => lane.pull(buf),
             Self::Xhttp(lane) => lane.pull(buf),
-            Self::Chunks(chunks) => chunks.pull(buf),
             Self::Mux(lane) => lane.pull(buf),
-            Self::EncRead(enc) => enc.read(buf),
-            Self::EncWrite(_) => Err(std::io::Error::other("vlessenc")),
             Self::RealityRead(link) => link.read(buf),
             Self::RealityWrite(_) => Err(std::io::Error::other("reality")),
             Self::H2(link) => link.read(buf),
             Self::Vision(link) => link.read(buf),
-            Self::Duplex(read, _) => read.read(buf),
             Self::Prefix(inner, prefix) => {
                 if prefix.is_empty() { return inner.read(buf); }
                 let n = prefix.len().min(buf.len());
@@ -2264,32 +1573,15 @@ impl Write for Link {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Closed => Err(io::ErrorKind::BrokenPipe.into()),
-            Self::ReadyTcp(socket) => socket.try_write(buf),
             Self::MaskedWrite(link) => link.write(buf),
             Self::MaskedRead(_) => Err(io::ErrorKind::Unsupported.into()),
-            Self::XdriveWrite(io) => io.write(buf),
-            Self::HysteriaWrite(io) => io.write(buf),
-            Self::XdriveRead(_) | Self::HysteriaRead(_) => Err(std::io::Error::other("read half")),
             Self::Tcp(tcp) => tcp.write(buf),
-            Self::TlsWrite(tls) => tls.write(buf),
-            Self::TlsRead(_) => Err(std::io::Error::other("read half")),
-            Self::RawHttpWrite(write) => write.write(buf),
-            Self::HttpPrefaceRead(_) => Err(std::io::Error::other("read half")),
-            Self::WsWrite(ws) => ws.write(buf),
-            Self::WsRead(_) => Err(std::io::Error::other("read half")),
-            Self::Grpc(grpc) => grpc.write(buf),
-            Self::Http(http) => http.write(buf),
-            Self::Kcp(lane) => lane.push(buf),
             Self::Xhttp(lane) => lane.push(buf),
-            Self::Chunks(chunks) => chunks.push(buf),
             Self::Mux(lane) => lane.push(buf),
-            Self::EncRead(_) => Err(std::io::Error::other("vlessenc")),
-            Self::EncWrite(enc) => enc.write(buf),
             Self::RealityRead(_) => Err(std::io::Error::other("reality")),
             Self::RealityWrite(link) => link.write(buf),
             Self::H2(link) => link.write(buf),
             Self::Vision(link) => link.write(buf),
-            Self::Duplex(_, write) => write.write(buf),
             Self::Prefix(inner, _) => inner.write(buf),
             Self::Response(inner, response) => write_after(inner, response, buf),
             Self::LimitedWrite(link) => link.write(buf),
@@ -2299,32 +1591,16 @@ impl Write for Link {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Self::Closed | Self::ReadyTcp(_) => Ok(()),
+            Self::Closed => Ok(()),
             Self::MaskedWrite(link) => link.flush(),
             Self::MaskedRead(_) => Ok(()),
-            Self::XdriveWrite(io) => io.flush(),
-            Self::HysteriaWrite(io) => io.flush(),
-            Self::XdriveRead(_) | Self::HysteriaRead(_) => Ok(()),
             Self::Tcp(tcp) => tcp.flush(),
-            Self::TlsWrite(tls) => tls.flush(),
-            Self::TlsRead(_) => Ok(()),
-            Self::RawHttpWrite(write) => write.flush(),
-            Self::HttpPrefaceRead(_) => Ok(()),
-            Self::WsWrite(ws) => ws.flush(),
-            Self::WsRead(_) => Ok(()),
-            Self::Grpc(grpc) => grpc.flush(),
-            Self::Http(http) => http.flush(),
-            Self::Kcp(_) => Ok(()),
             Self::Xhttp(lane) => lane.flush(),
-            Self::Chunks(chunks) => chunks.flush(),
             Self::Mux(_) => Ok(()),
-            Self::EncRead(_) => Ok(()),
-            Self::EncWrite(enc) => enc.flush(),
             Self::RealityRead(_) => Ok(()),
             Self::RealityWrite(link) => link.flush(),
             Self::H2(link) => link.flush(),
             Self::Vision(link) => link.flush(),
-            Self::Duplex(_, write) => write.flush(),
             Self::Prefix(inner, _) => inner.flush(),
             Self::Response(inner, _) => inner.flush(),
             Self::LimitedWrite(link) => link.flush(),
@@ -2359,16 +1635,9 @@ fn write_after(inner: &mut Link, response: &mut Vec<u8>, buf: &[u8]) -> io::Resu
     result
 }
 
-fn split_duplex(link: Link) -> (Link, Link) {
-    let Link::Duplex(read, write) = link else { unreachable!("duplex transport") };
-    (*read, *write)
-}
-
 impl kerlico_vless::VisionTransport for Link {
     fn read_direct(&mut self) -> std::io::Result<()> {
         match self {
-            Self::TlsRead(tls) => tls.start_direct(),
-            Self::EncRead(enc) => enc.start_direct(),
             Self::RealityRead(reality) => reality.wire.start_direct(),
             Self::Prefix(inner, _) => inner.read_direct(),
             _ => Err(std::io::Error::other("Vision requires a security record layer")),
@@ -2376,8 +1645,6 @@ impl kerlico_vless::VisionTransport for Link {
     }
     fn write_direct(&mut self) -> std::io::Result<()> {
         match self {
-            Self::TlsWrite(tls) => tls.start_direct(),
-            Self::EncWrite(enc) => enc.start_direct(),
             Self::RealityWrite(reality) => reality.0.lock().expect("REALITY writer").start_direct(),
             Self::Response(inner, _) => inner.write_direct(),
             _ => Err(std::io::Error::other("Vision requires a security record layer")),
@@ -2387,9 +1654,7 @@ impl kerlico_vless::VisionTransport for Link {
 
 fn alpn(settings: &Settings) -> Vec<String> {
     let names = kerlico_vless::string_list(settings.text("alpn").unwrap_or("")).unwrap_or_default();
-    if names.is_empty() && settings.text("network").ok() == Some("xdrive") {
-        vec!["h2".to_string(), "http/1.1".to_string()]
-    } else if names.is_empty() && matches!(settings.text("network").unwrap_or(""), "http" | "grpc" | "xhttp" | "splithttp") {
+    if names.is_empty() && matches!(settings.text("network").unwrap_or(""), "xhttp" | "splithttp") {
         vec!["h2".to_string()]
     } else {
         names
@@ -3141,12 +2406,7 @@ impl Arrival {
 }
 
 fn fall_back(read: Link, write: Link, mut prefix: Vec<u8>, dest: &FallbackSet, arrival: &Arrival) -> Option<Ready> {
-    let (name, alpn) = if let Link::TlsRead(link) = &read {
-        link.identity()
-    } else {
-        (arrival.name.clone(), arrival.alpn.clone())
-    };
-    let rule = dest.pick(&name, &alpn, &prefix)?;
+    let rule = dest.pick(&arrival.name, &arrival.alpn, &prefix)?;
     let destination = Destination::new(rule.host.clone(), rule.port, Transport::Tcp).ok()?;
     let peer = arrival.peer;
     if rule.xver != 0 {
@@ -3270,11 +2530,6 @@ fn handshake(
     read.set_timeout(Duration::from_secs(10));
     write.set_timeout(Duration::from_secs(10));
     if !prelude.is_empty() { read = Link::Prefix(Box::new(read), prelude.into()); }
-    if let Some((secret, mode, from, to, pad)) = &accounts.encryption {
-        let (reader, writer) = kerlico_vless::accept_encrypted(Box::new(read), Box::new(write), secret, *mode, *from, *to, pad).ok()?;
-        read = Link::EncRead(Box::new(reader));
-        write = Link::EncWrite(Box::new(writer));
-    }
     let (request, prefix, full) = match read_request(&mut read, Vec::new()) {
         Ok(value) => value,
         Err(buf) => return fall_back(read, write, buf, &fallback, &arrival),
@@ -3391,9 +2646,6 @@ impl InboundStream for Stream {
         Ok(true)
     }
 
-    fn take_async_tcp(&mut self) -> Result<Option<kerlico_shared::AsyncTcp>, PlaneFault> {
-        async_native::take(self)
-    }
     fn check_datagram(&self) -> Result<(), PlaneFault> {
         match &*self.read.lock().expect("read") {
             Link::Mux(lane) if lane.datagram && lane.ended() => Err(PlaneFault::Closed),
@@ -3557,8 +2809,7 @@ mod tests {
     use super::*;
     use kerlico_vless::reality_writer;
     use kerlico_shared::ListenAddr;
-    use std::fs;
-    use kerlico_vless::{decode_mux, decode_udp, encode_request, encode_udp, Addr, Command, Request, Vision, NEW};
+    use kerlico_vless::{decode_mux, decode_udp, encode_request, encode_udp, Addr, Command, Request, NEW};
     use std::net::Ipv4Addr;
 
     #[cfg(target_os = "linux")]
@@ -3713,7 +2964,7 @@ mod tests {
         drop(listener);
         let mut settings = Settings::default();
         settings.insert_text("decryption", "none");
-        let mut inbound = listen(
+        let mut inbound = test_listen(
             &NodeTag::parse("v").unwrap(),
             &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
             &settings,
@@ -3772,7 +3023,7 @@ mod tests {
             drop(listener);
             let mut settings = Settings::default();
             settings.insert_text("decryption", "none");
-            let mut inbound = listen(
+            let mut inbound = test_listen(
                 &NodeTag::parse("v").unwrap(),
                 &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
                 &settings,
@@ -3835,7 +3086,7 @@ mod tests {
         drop(listener);
         let mut settings = Settings::default();
         settings.insert_text("decryption", "none");
-        let mut inbound = listen(
+        let mut inbound = test_listen(
             &NodeTag::parse("v").unwrap(),
             &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
             &settings,
@@ -3887,7 +3138,7 @@ mod tests {
         drop(listener);
         let mut settings = Settings::default();
         settings.insert_text("decryption", "none");
-        let mut inbound = listen(
+        let mut inbound = test_listen(
             &NodeTag::parse("v").unwrap(),
             &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
             &settings,
@@ -3960,105 +3211,6 @@ mod tests {
         client.join().unwrap();
         assert!(matches!(inbound.accept(), Err(OpenError::Again)));
     }
-
-    #[test]
-    #[ignore = "requires XRAY pointing to the pinned Xray binary"]
-    fn official_xray_reverse_bridge_dials_the_origin() {
-        let xray = std::env::var("XRAY").expect("XRAY is required");
-        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin_port = origin.local_addr().unwrap().port();
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let udp_port = udp.local_addr().unwrap().port();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let got = Arc::clone(&seen);
-        thread::spawn(move || {
-            let (mut socket, _) = origin.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(3))).ok();
-            let mut buf = [0u8; 64];
-            if let Ok(n) = socket.read(&mut buf) {
-                *got.lock().expect("origin") = buf[..n].to_vec();
-                socket.write_all(b"pong").unwrap();
-            }
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "5783a3e7-e373-51cd-8642-c83782b807c5");
-        account.insert_text("reverse", "bridge");
-        inbound.add_user(&UserEmail::parse("alice").unwrap(), &account).unwrap();
-        let config = std::env::temp_dir().join(format!("kerlico-reverse-{port}.json"));
-        fs::write(
-            &config,
-            format!(
-                r#"{{"log":{{"loglevel":"warning"}},"outbounds":[{{"protocol":"freedom","tag":"direct","settings":{{"finalRules":[{{"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":"{origin_port}"}},{{"action":"allow","network":"udp","ip":["127.0.0.1/32"],"port":"{udp_port}"}}]}}}},{{"protocol":"vless","tag":"proxy","settings":{{"address":"127.0.0.1","port":{port},"id":"5783a3e7-e373-51cd-8642-c83782b807c5","encryption":"none","reverse":{{"tag":"bridge"}}}}}}],"routing":{{"rules":[{{"type":"field","inboundTag":["bridge"],"outboundTag":"direct"}}]}}}}"#
-            ),
-        )
-        .unwrap();
-        let mut child = std::process::Command::new(xray)
-            .args(["run", "-c"])
-            .arg(&config)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let started = std::time::Instant::now();
-        let response = loop {
-            if let Ok(stream) = open_reverse("bridge", "127.0.0.1", origin_port, true, b"ping") { break stream; }
-            if started.elapsed() > Duration::from_secs(6) {
-                let _ = child.kill();
-                panic!("reverse portal did not open");
-            }
-            thread::sleep(Duration::from_millis(100));
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(4);
-        while seen.lock().expect("origin").is_empty() && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(50));
-        }
-        let body = seen.lock().expect("origin").clone();
-        let mut reply = [0; 4];
-        let received = loop {
-            match response.read_from_user(&mut reply) {
-                Err(PlaneFault::Again) if std::time::Instant::now() < deadline => continue,
-                result => break result,
-            }
-        };
-        let oversized = (|| -> Result<(), String> {
-            let first = vec![0xfa; 8193];
-            assert!(!kerlico_vless::UdpFraming::Mux.carries(&first));
-            let lane = open_reverse("bridge", "127.0.0.1", udp_port, false, &first).map_err(|e| format!("open UDP lane: {e:?}"))?;
-            lane.write_to_user(b"second datagram").map_err(|e| format!("write UDP lane: {e:?}"))?;
-            let mut bytes = vec![0; 16 * 1024];
-            let (n, peer) = udp.recv_from(&mut bytes).map_err(|e| format!("receive next datagram: {e}"))?;
-            if &bytes[..n] != b"second datagram" { return Err(format!("the origin got {n} bytes instead of the second datagram")); }
-            udp.send_to(b"udp reply", peer).map_err(|e| format!("send UDP reply: {e}"))?;
-            let deadline = std::time::Instant::now() + Duration::from_secs(4);
-            loop {
-                match lane.read_from_user(&mut bytes) {
-                    Ok(n) if &bytes[..n] == b"udp reply" => return Ok(()),
-                    Err(PlaneFault::Again) if std::time::Instant::now() < deadline => continue,
-                    other => return Err(format!("UDP reply did not arrive: {other:?}")),
-                }
-            }
-        })();
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_file(config);
-        assert_eq!(body, b"ping");
-        assert_eq!(received, Ok(4));
-        assert_eq!(&reply, b"pong");
-        oversized.expect("oversized first Portal datagram");
-    }
-
     #[test]
     fn reverse_user_refuses_a_forward_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4066,7 +3218,7 @@ mod tests {
         drop(listener);
         let mut settings = Settings::default();
         settings.insert_text("decryption", "none");
-        let mut inbound = listen(
+        let mut inbound = test_listen(
             &NodeTag::parse("v").unwrap(),
             &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
             &settings,
@@ -4096,99 +3248,6 @@ mod tests {
         client.join().unwrap();
         assert!(matches!(inbound.accept(), Err(OpenError::Again)));
     }
-
-    #[test]
-    fn native_encryption_then_vless() {
-        let (secret, public) = kerlico_vless::native_pair();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", kerlico_vless::encode_key("mlkem768x25519plus.native.0s.", &secret));
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "5783a3e7-e373-51cd-8642-c83782b807c5");
-        inbound.add_user(&UserEmail::parse("alice").unwrap(), &account).unwrap();
-        let client = thread::spawn(move || {
-            let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            let (mut reader, mut writer) = kerlico_vless::connect_native(socket, &[kerlico_vless::NfsKey::X25519(public)], 0, false, &kerlico_vless::Pad::empty()).unwrap();
-            let request = Request {
-                id: parse_id("5783a3e7-e373-51cd-8642-c83782b807c5").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            writer.write_all(&encode_request(&request).unwrap()).unwrap();
-            let mut response = [0u8; 6];
-            reader.read_exact(&mut response).unwrap();
-            assert_eq!(&response, b"\0\0pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn reality_hello_then_vless() {
-        let (private, public) = kerlico_vless::reality_pair();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("security", "reality");
-        settings.insert_text("privateKey", kerlico_vless::encode_reality_key(&private));
-        settings.insert_text("shortId", "0102030405060708");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "5783a3e7-e373-51cd-8642-c83782b807c5");
-        inbound.add_user(&UserEmail::parse("alice").unwrap(), &account).unwrap();
-        let short_id = [1u8, 2, 3, 4, 5, 6, 7, 8];
-        let client = thread::spawn(move || {
-            let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            let (hello, secret, kem) = kerlico_vless::reality_offer_hybrid(&public, &short_id, "www.example.com").unwrap();
-            let mut writer = socket.try_clone().unwrap();
-            writer.write_all(&hello).unwrap();
-            let mut reader = socket;
-            let flight = kerlico_vless::take_flight(&mut reader).unwrap();
-            let (read_key, write_key, finished) = kerlico_vless::client_keys(&hello, &flight, &secret, Some(&kem), &public).unwrap();
-            writer.write_all(&finished).unwrap();
-            let mut reader = kerlico_vless::reality_reader(reader, read_key);
-            let mut writer = kerlico_vless::reality_writer(writer, write_key);
-            let request = Request {
-                id: parse_id("5783a3e7-e373-51cd-8642-c83782b807c5").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            writer.write_all(&encode_request(&request).unwrap()).unwrap();
-            let mut response = [0u8; 6];
-            reader.read_exact(&mut response).unwrap();
-            assert_eq!(&response, b"\0\0pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
     #[test]
     fn udp_length_prefix_is_one_datagram() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4196,7 +3255,7 @@ mod tests {
         drop(listener);
         let mut settings = Settings::default();
         settings.insert_text("decryption", "none");
-        let mut inbound = listen(
+        let mut inbound = test_listen(
             &NodeTag::parse("v").unwrap(),
             &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
             &settings,
@@ -4244,809 +3303,37 @@ mod tests {
 
     #[test]
     fn unsupported_network_and_flow_are_rejected() {
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "reality");
         let bind = ListenAddr::v4(Ipv4Addr::LOCALHOST, 9).unwrap();
-        assert!(listen(&NodeTag::parse("v").unwrap(), &bind, &settings).is_err());
-        settings.insert_text("network", "tcp");
-        settings.insert_text("flow", "nope");
-        assert!(listen(&NodeTag::parse("v").unwrap(), &bind, &settings).is_err());
-        settings.insert_text("flow", "");
-        settings.insert_text("security", "tls");
-        assert!(listen(&NodeTag::parse("v").unwrap(), &bind, &settings).is_err());
+        let reject = |decryption: &str, network: &str, security: &str, flow: &str| {
+            let mut settings = Settings::default();
+            settings.insert_text("decryption", decryption);
+            settings.insert_text("network", network);
+            settings.insert_text("security", security);
+            settings.insert_text("flow", flow);
+            assert!(
+                listen(&NodeTag::parse("v").unwrap(), &bind, &settings).is_err(),
+                "accepted {network}/{security}/{flow}/{decryption}"
+            );
+        };
+        reject("none", "reality", "reality", "");
+        reject("none", "ws", "reality", "xtls-rprx-vision");
+        reject("none", "websocket", "reality", "xtls-rprx-vision");
+        reject("none", "httpupgrade", "reality", "xtls-rprx-vision");
+        reject("none", "grpc", "reality", "");
+        reject("none", "http", "reality", "");
+        reject("none", "mkcp", "reality", "");
+        reject("none", "hysteria", "tls", "");
+        reject("none", "xdrive", "tls", "");
+        reject("none", "tcp", "tls", "xtls-rprx-vision");
+        reject("none", "tcp", "none", "xtls-rprx-vision");
+        reject("none", "tcp", "", "xtls-rprx-vision");
+        reject("none", "tcp", "reality", "");
+        reject("none", "tcp", "reality", "nope");
+        reject("none", "xhttp", "reality", "xtls-rprx-vision");
+        reject("none", "xhttp", "tls", "");
+        reject("none", "xhttp", "none", "");
+        reject("mlkem768x25519plus.native.0s.key", "tcp", "reality", "xtls-rprx-vision");
     }
-
-    #[test]
-    fn tls_carries_the_vless_header() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("security", "tls");
-        settings.insert_text("certificate", certified.cert.pem());
-        settings.insert_text("key", certified.key_pair.serialize_pem());
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        account.insert_text("flow", "xtls-rprx-vision");
-        inbound
-            .add_user(&UserEmail::parse("alice").unwrap(), &account)
-            .unwrap();
-        let client = thread::spawn(move || {
-            let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            let config = kerlico_vless::client_config(&[], true).unwrap();
-            let mut link = kerlico_vless::connect_tls(tcp, config, "localhost").unwrap();
-            let id = parse_id("11111111-1111-1111-1111-111111111111").unwrap();
-            let request = Request {
-                id,
-                flow: "xtls-rprx-vision".to_string(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            link.write_all(&encode_request(&request).unwrap()).unwrap();
-            let mut writer = Vision::new(id);
-            link.write_all(&writer.seal(b"ping")).unwrap();
-            let mut response = [0u8; 2];
-            link.read_exact(&mut response).unwrap();
-            assert_eq!(response, [0, 0]);
-            let mut reader = Vision::new(id);
-            let mut tmp = [0u8; 2048];
-            let mut plain = Vec::new();
-            while plain.len() < 4 {
-                let n = link.read(&mut tmp).unwrap();
-                assert!(n > 0);
-                reader.push(&tmp[..n]);
-                let mut piece = [0u8; 64];
-                loop {
-                    let got = reader.pop(&mut piece);
-                    if got == 0 {
-                        break;
-                    }
-                    plain.extend_from_slice(&piece[..got]);
-                }
-            }
-            assert_eq!(&plain[..4], b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn vision_padding_is_removed_before_the_handoff() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("security", "tls");
-        settings.insert_text("certificate", certified.cert.pem());
-        settings.insert_text("key", certified.key_pair.serialize_pem());
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        account.insert_text("flow", "xtls-rprx-vision");
-        inbound
-            .add_user(&UserEmail::parse("alice").unwrap(), &account)
-            .unwrap();
-        let id = parse_id("11111111-1111-1111-1111-111111111111").unwrap();
-        let client = thread::spawn(move || {
-            let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            let mut socket = kerlico_vless::connect_tls(tcp, kerlico_vless::client_config(&[], true).unwrap(), "localhost").unwrap();
-            let request = Request {
-                id,
-                flow: "xtls-rprx-vision".to_string(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            socket.write_all(&encode_request(&request).unwrap()).unwrap();
-            let mut writer = Vision::new(id);
-            socket.write_all(&writer.seal(b"ping")).unwrap();
-            let mut response = [0u8; 2];
-            socket.read_exact(&mut response).unwrap();
-            let mut reader = Vision::new(id);
-            let mut tmp = [0u8; 2048];
-            let mut plain = Vec::new();
-            while plain.len() < 4 {
-                let n = socket.read(&mut tmp).unwrap();
-                assert!(n > 0);
-                reader.push(&tmp[..n]);
-                let mut buf = [0u8; 64];
-                loop {
-                    let got = reader.pop(&mut buf);
-                    if got == 0 {
-                        break;
-                    }
-                    plain.extend_from_slice(&buf[..got]);
-                }
-            }
-            assert_eq!(&plain[..4], b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn httpupgrade_then_vless() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "httpupgrade");
-        settings.insert_text("path", "/vless");
-        settings.insert_text("host", "localhost");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        inbound
-            .add_user(&UserEmail::parse("alice").unwrap(), &account)
-            .unwrap();
-        let client = thread::spawn(move || {
-            let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            socket
-                .write_all(&kerlico_vless::upgrade_request("localhost", "/vless"))
-                .unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 256];
-            loop {
-                let n = socket.read(&mut tmp).unwrap();
-                buf.extend_from_slice(&tmp[..n]);
-                if let Ok(used) = kerlico_vless::take_upgrade_response(&buf) {
-                    assert_eq!(used, buf.len());
-                    break;
-                }
-            }
-            let request = Request {
-                id: parse_id("11111111-1111-1111-1111-111111111111").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            socket.write_all(&encode_request(&request).unwrap()).unwrap();
-            socket.write_all(b"ping").unwrap();
-            let mut response = [0u8; 2];
-            socket.read_exact(&mut response).unwrap();
-            let mut got = [0u8; 4];
-            socket.read_exact(&mut got).unwrap();
-            assert_eq!(&got, b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn websocket_frames_carry_vless() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "ws");
-        settings.insert_text("path", "/vless");
-        settings.insert_text("host", "localhost");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        inbound
-            .add_user(&UserEmail::parse("alice").unwrap(), &account)
-            .unwrap();
-        let client = thread::spawn(move || {
-            let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            let request_bytes = kerlico_vless::upgrade_request("localhost", "/vless");
-            let key = kerlico_vless::header_value(std::str::from_utf8(&request_bytes).unwrap(), "sec-websocket-key").unwrap();
-            socket.write_all(&request_bytes).unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 512];
-            loop {
-                let n = socket.read(&mut tmp).unwrap();
-                buf.extend_from_slice(&tmp[..n]);
-                if let Ok(used) = kerlico_vless::take_upgrade_response(&buf) {
-                    let head = std::str::from_utf8(&buf[..used]).unwrap();
-                    assert_eq!(
-                        kerlico_vless::header_value(head, "sec-websocket-accept").as_deref(),
-                        Some(kerlico_vless::accept_value(&key).as_str())
-                    );
-                    break;
-                }
-            }
-            let request = Request {
-                id: parse_id("11111111-1111-1111-1111-111111111111").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            socket
-                .write_all(&kerlico_vless::encode_frame(0x2, &encode_request(&request).unwrap(), true))
-                .unwrap();
-            socket
-                .write_all(&kerlico_vless::encode_frame(0x2, b"ping", true))
-                .unwrap();
-            let mut decoder = kerlico_vless::FrameDecoder::new(false);
-            let mut plain = Vec::new();
-            while plain.len() < 6 {
-                let n = socket.read(&mut tmp).unwrap();
-                decoder.push(&tmp[..n]).unwrap();
-                let mut piece = [0u8; 64];
-                loop {
-                    let got = decoder.pop(&mut piece);
-                    if got == 0 {
-                        break;
-                    }
-                    plain.extend_from_slice(&piece[..got]);
-                }
-            }
-            assert_eq!(&plain[..2], &[0, 0]);
-            assert_eq!(&plain[2..6], b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn grpc_gun_then_vless() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "grpc");
-        settings.insert_text("serviceName", "GunService");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        inbound
-            .add_user(&UserEmail::parse("alice").unwrap(), &account)
-            .unwrap();
-        let client = thread::spawn(move || {
-            let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-            let conn = GrpcConnection::connect(socket.try_clone().unwrap(), socket).unwrap();
-            let mut io = conn.open("localhost", "/GunService/Tun", "http").unwrap();
-            let request = Request {
-                id: parse_id("11111111-1111-1111-1111-111111111111").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            io.write_all(&encode_request(&request).unwrap()).unwrap();
-            io.write_all(b"ping").unwrap();
-            let mut response = [0u8; 2];
-            io.read_exact(&mut response).unwrap();
-            let mut got = [0u8; 4];
-            io.read_exact(&mut got).unwrap();
-            assert_eq!(&got, b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn grpc_trusted_forwarding_sets_the_udp_session_source() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "grpc");
-        settings.insert_text("serviceName", "GunService");
-        settings.insert_text("sockopt", r#"{"trustedXForwardedFor":["X-Trusted-CDN"]}"#);
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        ).unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "forwarded");
-        inbound.add_user(&UserEmail::parse("alice").unwrap(), &account).unwrap();
-
-        let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let actual_peer = socket.local_addr().unwrap();
-        let connection = kerlico_vless::H2Conn::connect(socket.try_clone().unwrap(), socket).unwrap();
-        let request = encode_request(&Request {
-            id: parse_id("forwarded").unwrap(),
-            flow: String::new(),
-            seed: Vec::new(),
-            command: Command::Udp,
-            port: 53,
-            address: Addr::Domain("example.test".into()),
-        }).unwrap();
-        let mut hunk = vec![0];
-        hunk.extend_from_slice(&(request.len() as u32 + 2).to_be_bytes());
-        hunk.extend_from_slice(&[10, request.len().try_into().unwrap()]);
-        hunk.extend_from_slice(&request);
-        let mut headers = vec![
-            ("content-type", "application/grpc"),
-            ("x-forwarded-for", "203.0.113.7, 192.0.2.9"),
-        ];
-        let mut first = connection.open("POST", "/GunService/Tun", "localhost", "http", &headers, false).unwrap();
-        first.write_all(&hunk).unwrap();
-        let first = wait_handoff(&mut *inbound);
-        assert_eq!(first.peer(), Some(actual_peer));
-        headers.push(("x-trusted-cdn", "1"));
-        let mut second = connection.open("POST", "/GunService/TunMulti", "localhost", "http", &headers, false).unwrap();
-        second.write_all(&hunk).unwrap();
-        let second = wait_handoff(&mut *inbound);
-        assert_eq!(second.peer(), Some("203.0.113.7:0".parse().unwrap()));
-    }
-
-    #[test]
-    fn grpc_over_reality_then_vless() {
-        let (private, public) = kerlico_vless::reality_pair();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "grpc");
-        settings.insert_text("serviceName", "GunService");
-        settings.insert_text("security", "reality");
-        settings.insert_text("privateKey", kerlico_vless::encode_reality_key(&private));
-        settings.insert_text("shortId", "0102030405060708");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        inbound.add_user(&UserEmail::parse("alice").unwrap(), &account).unwrap();
-        let short_id = [1u8, 2, 3, 4, 5, 6, 7, 8];
-        let client = thread::spawn(move || {
-            let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            let (hello, secret, kem) = kerlico_vless::reality_offer_hybrid(&public, &short_id, "www.example.com").unwrap();
-            let mut writer = socket.try_clone().unwrap();
-            writer.write_all(&hello).unwrap();
-            let mut reader = socket;
-            let flight = kerlico_vless::take_flight(&mut reader).unwrap();
-            let (read_key, write_key, finished) = kerlico_vless::client_keys(&hello, &flight, &secret, Some(kem.as_slice()), &public).unwrap();
-            writer.write_all(&finished).unwrap();
-            reader.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-            let conn = GrpcConnection::connect(reality_reader(reader, read_key), reality_writer(writer, write_key)).unwrap();
-            let mut io = conn.open("localhost", "/GunService/Tun", "https").unwrap();
-            let request = Request {
-                id: parse_id("11111111-1111-1111-1111-111111111111").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            io.write_all(&encode_request(&request).unwrap()).unwrap();
-            let mut response = [0u8; 6];
-            io.read_exact(&mut response).unwrap();
-            assert_eq!(&response, b"\0\0pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn http2_then_vless() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "http");
-        settings.insert_text("path", "/vless");
-        settings.insert_text("host", "example.com");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        inbound
-            .add_user(&UserEmail::parse("alice").unwrap(), &account)
-            .unwrap();
-        let client = thread::spawn(move || {
-            let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            let mut io = kerlico_vless::HttpIo::connect(socket, "example.com", "/vless", "POST", "http").unwrap();
-            let request = Request {
-                id: parse_id("11111111-1111-1111-1111-111111111111").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            io.write_all(&encode_request(&request).unwrap()).unwrap();
-            io.write_all(b"ping").unwrap();
-            let mut response = [0u8; 2];
-            io.read_exact(&mut response).unwrap();
-            let mut got = [0u8; 4];
-            io.read_exact(&mut got).unwrap();
-            assert_eq!(&got, b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn mkcp_then_vless() {
-        let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "mkcp");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        inbound
-            .add_user(&UserEmail::parse("alice").unwrap(), &account)
-            .unwrap();
-        let client = thread::spawn(move || {
-            let mut io = kerlico_vless::KcpIo::connect("127.0.0.1", port, 7).unwrap();
-            let request = Request {
-                id: parse_id("11111111-1111-1111-1111-111111111111").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            io.write_all(&encode_request(&request).unwrap()).unwrap();
-            io.write_all(b"ping").unwrap();
-            let mut response = [0u8; 2];
-            io.read_exact(&mut response).unwrap();
-            let mut got = [0u8; 4];
-            io.read_exact(&mut got).unwrap();
-            assert_eq!(&got, b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn mkcp_srtp_seed_then_vless() {
-        let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "mkcp");
-        settings.insert_text("header", "srtp");
-        settings.insert_text("seed", "secret");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        inbound.add_user(&UserEmail::parse("alice").unwrap(), &account).unwrap();
-        let client = thread::spawn(move || {
-            let mask = kerlico_vless::kcp_mask("srtp", "", "secret").unwrap();
-            let mut io = kerlico_vless::KcpIo::connect_with("127.0.0.1", port, 7, mask).unwrap();
-            let request = Request {
-                id: parse_id("11111111-1111-1111-1111-111111111111").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            io.write_all(&encode_request(&request).unwrap()).unwrap();
-            io.write_all(b"ping").unwrap();
-            let mut response = [0u8; 2];
-            io.read_exact(&mut response).unwrap();
-            let mut got = [0u8; 4];
-            io.read_exact(&mut got).unwrap();
-            assert_eq!(&got, b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn xhttp_packet_up_then_vless() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "xhttp");
-        settings.insert_text("path", "/xh");
-        settings.insert_text("host", "example.com");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        inbound
-            .add_user(&UserEmail::parse("alice").unwrap(), &account)
-            .unwrap();
-        let client = thread::spawn(move || {
-            let session = "abc";
-            let mut download = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            kerlico_vless::write_get(&mut download, "example.com", &kerlico_vless::session_path("/xh", session, None)).unwrap();
-            let leftover = kerlico_vless::read_response_head(&mut download).unwrap();
-            let mut reader = kerlico_vless::ChunkReader::new(download, leftover);
-            let request = Request {
-                id: parse_id("11111111-1111-1111-1111-111111111111").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            let mut upload = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            kerlico_vless::write_post(
-                &mut upload,
-                "example.com",
-                &kerlico_vless::session_path("/xh", session, Some(0)),
-                &encode_request(&request).unwrap(),
-            )
-            .unwrap();
-            kerlico_vless::read_response_head(&mut upload).unwrap();
-            let mut ping = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            kerlico_vless::write_post(&mut ping, "example.com", &kerlico_vless::session_path("/xh", session, Some(1)), b"ping").unwrap();
-            kerlico_vless::read_response_head(&mut ping).unwrap();
-            let mut response = [0u8; 2];
-            assert_eq!(reader.pull(&mut response).unwrap(), 2);
-            let mut got = [0u8; 4];
-            let mut filled = 0;
-            while filled < 4 {
-                filled += reader.pull(&mut got[filled..]).unwrap();
-            }
-            assert_eq!(&got, b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn xhttp_over_reality_then_vless() {
-        let (private, public) = kerlico_vless::reality_pair();
-        let short_id = [1u8, 2, 3, 4, 5, 6, 7, 8];
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "xhttp");
-        settings.insert_text("path", "/xh");
-        settings.insert_text("host", "example.com");
-        settings.insert_text("security", "reality");
-        settings.insert_text("privateKey", kerlico_vless::encode_reality_key(&private));
-        settings.insert_text("shortId", "0102030405060708");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        inbound.add_user(&UserEmail::parse("alice").unwrap(), &account).unwrap();
-        let client = thread::spawn(move || {
-            let wrap = |port: u16| {
-                let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-                let (hello, secret, kem) = kerlico_vless::reality_offer_hybrid(&public, &short_id, "example.com").unwrap();
-                let mut writer = socket.try_clone().unwrap();
-                writer.write_all(&hello).unwrap();
-                let mut reader = socket;
-                let flight = kerlico_vless::take_flight(&mut reader).unwrap();
-                let (read_key, write_key, finished) = kerlico_vless::client_keys(&hello, &flight, &secret, Some(kem.as_slice()), &public).unwrap();
-            writer.write_all(&finished).unwrap();
-                RealityDuplex::new(reality_reader(reader, read_key), reality_writer(writer, write_key))
-            };
-            let session = "abc";
-            let mut download = wrap(port);
-            kerlico_vless::write_get(&mut download, "example.com", &kerlico_vless::session_path("/xh", session, None)).unwrap();
-            let leftover = kerlico_vless::read_response_head(&mut download).unwrap();
-            let mut reader = kerlico_vless::ChunkReader::new(download, leftover);
-            let request = Request {
-                id: parse_id("11111111-1111-1111-1111-111111111111").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            let mut upload = wrap(port);
-            kerlico_vless::write_post(&mut upload, "example.com", &kerlico_vless::session_path("/xh", session, Some(0)), &encode_request(&request).unwrap()).unwrap();
-            kerlico_vless::read_response_head(&mut upload).unwrap();
-            let mut ping = wrap(port);
-            kerlico_vless::write_post(&mut ping, "example.com", &kerlico_vless::session_path("/xh", session, Some(1)), b"ping").unwrap();
-            kerlico_vless::read_response_head(&mut ping).unwrap();
-            let mut response = [0u8; 2];
-            assert_eq!(reader.pull(&mut response).unwrap(), 2);
-            let mut got = [0u8; 4];
-            let mut filled = 0;
-            while filled < 4 {
-                filled += reader.pull(&mut got[filled..]).unwrap();
-            }
-            assert_eq!(&got, b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
     #[test]
     fn xhttp_h2_over_reality_then_vless() {
         let (private, public) = kerlico_vless::reality_pair();
@@ -5364,141 +3651,13 @@ mod tests {
     }
 
     #[test]
-    fn xhttp_stream_one_then_vless() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "xhttp");
-        settings.insert_text("mode", "stream-one");
-        settings.insert_text("path", "/xh");
-        settings.insert_text("host", "example.com");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        inbound
-            .add_user(&UserEmail::parse("alice").unwrap(), &account)
-            .unwrap();
-        let client = thread::spawn(move || {
-            let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            kerlico_vless::write_stream_post(&mut socket, "example.com", "/xh/").unwrap();
-            let leftover = kerlico_vless::read_response_head(&mut socket).unwrap();
-            let pair = kerlico_vless::ChunkPair::open(socket, leftover).unwrap();
-            let request = Request {
-                id: parse_id("11111111-1111-1111-1111-111111111111").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            pair.push(&encode_request(&request).unwrap()).unwrap();
-            pair.push(b"ping").unwrap();
-            let mut response = [0u8; 2];
-            assert_eq!(pair.pull(&mut response).unwrap(), 2);
-            let mut got = [0u8; 4];
-            let mut filled = 0;
-            while filled < 4 {
-                filled += pair.pull(&mut got[filled..]).unwrap();
-            }
-            assert_eq!(&got, b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
-    fn xhttp_stream_up_then_vless() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("network", "xhttp");
-        settings.insert_text("mode", "stream-up");
-        settings.insert_text("path", "/xh");
-        settings.insert_text("host", "example.com");
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        inbound
-            .add_user(&UserEmail::parse("alice").unwrap(), &account)
-            .unwrap();
-        let client = thread::spawn(move || {
-            let mut download = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            kerlico_vless::write_get(&mut download, "example.com", "/xh/abc").unwrap();
-            let leftover = kerlico_vless::read_response_head(&mut download).unwrap();
-            let mut reader = kerlico_vless::ChunkReader::new(download, leftover);
-            let mut upload = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            kerlico_vless::write_stream_post(&mut upload, "example.com", "/xh/abc").unwrap();
-            let request = Request {
-                id: parse_id("11111111-1111-1111-1111-111111111111").unwrap(),
-                flow: String::new(),
-                seed: Vec::new(),
-                command: Command::Tcp,
-                port: 80,
-                address: Addr::Domain("example.com".to_string()),
-            };
-            kerlico_vless::write_chunk(&mut upload, &encode_request(&request).unwrap()).unwrap();
-            kerlico_vless::write_chunk(&mut upload, b"ping").unwrap();
-            let mut response = [0u8; 2];
-            assert_eq!(reader.pull(&mut response).unwrap(), 2);
-            let mut got = [0u8; 4];
-            let mut filled = 0;
-            while filled < 4 {
-                filled += reader.pull(&mut got[filled..]).unwrap();
-            }
-            assert_eq!(&got, b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().host(), "example.com");
-        let stream = handoff.stream();
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match stream.read_from_user(&mut buf[got..]) {
-                Ok(n) => got += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
     fn mux_frame_becomes_a_handoff() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let mut settings = Settings::default();
         settings.insert_text("decryption", "none");
-        let mut inbound = listen(
+        let mut inbound = test_listen(
             &NodeTag::parse("v").unwrap(),
             &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
             &settings,
@@ -5569,7 +3728,7 @@ mod tests {
         drop(listener);
         let mut settings = Settings::default();
         settings.insert_text("decryption", "none");
-        let mut inbound = listen(
+        let mut inbound = test_listen(
             &NodeTag::parse("v").unwrap(),
             &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
             &settings,
@@ -5633,97 +3792,6 @@ mod tests {
     }
 
     #[test]
-    fn vision_mux_udp_unwraps_the_datagram() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let mut settings = Settings::default();
-        settings.insert_text("decryption", "none");
-        settings.insert_text("security", "tls");
-        settings.insert_text("certificate", certified.cert.pem());
-        settings.insert_text("key", certified.key_pair.serialize_pem());
-        let mut inbound = listen(
-            &NodeTag::parse("v").unwrap(),
-            &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        let mut account = Settings::default();
-        account.insert_text("id", "11111111-1111-1111-1111-111111111111");
-        account.insert_text("flow", "xtls-rprx-vision");
-        inbound.add_user(&UserEmail::parse("alice").unwrap(), &account).unwrap();
-        let client = thread::spawn(move || {
-            let id = parse_id("11111111-1111-1111-1111-111111111111").unwrap();
-            let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            let mut socket = kerlico_vless::connect_tls(tcp, kerlico_vless::client_config(&[], true).unwrap(), "localhost").unwrap();
-            socket
-                .write_all(&encode_request(&Request {
-                    id,
-                    flow: "xtls-rprx-vision".to_string(),
-                    seed: Vec::new(),
-                    command: Command::Mux,
-                    port: 0,
-                    address: Addr::Domain(String::new()),
-                }).unwrap())
-                .unwrap();
-            let frame = kerlico_vless::encode_mux(&kerlico_vless::MuxFrame {
-                id: 0,
-                status: NEW,
-                option: DATA,
-                network: 2,
-                port: 20091,
-                address: Some(Addr::V4(Ipv4Addr::new(127, 0, 0, 1))),
-                payload: b"ping".to_vec(),
-                global_id: None,
-            });
-            let meta_len = u16::from_be_bytes([frame[0], frame[1]]) as usize;
-            let mut raw = Vec::new();
-            raw.extend_from_slice(&((meta_len + 8) as u16).to_be_bytes());
-            raw.extend_from_slice(&frame[2..2 + meta_len]);
-            raw.extend_from_slice(&[0u8; 8]);
-            raw.extend_from_slice(&frame[2 + meta_len..]);
-            let mut outbound = Vision::new(id);
-            socket.write_all(&outbound.seal(&raw)).unwrap();
-            let mut response = [0u8; 2];
-            socket.read_exact(&mut response).unwrap();
-            let mut inbound_pad = Vision::new(id);
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 512];
-            let payload = loop {
-                let n = socket.read(&mut tmp).unwrap();
-                inbound_pad.push(&tmp[..n]);
-                let mut plain = [0u8; 2048];
-                loop {
-                    let got = inbound_pad.pop(&mut plain);
-                    if got == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&plain[..got]);
-                }
-                if let Ok((frame, _)) = decode_mux(&buf) {
-                    break frame.payload;
-                }
-            };
-            assert_eq!(payload, b"pong");
-        });
-        let handoff = wait_handoff(&mut *inbound);
-        assert_eq!(handoff.destination().transport(), Transport::Udp);
-        let stream = handoff.stream();
-        let mut buf = [0u8; 16];
-        let n = loop {
-            match stream.read_from_user(&mut buf) {
-                Ok(n) => break n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("{error:?}"),
-            }
-        };
-        assert_eq!(&buf[..n], b"ping");
-        assert_eq!(stream.write_to_user(b"pong").unwrap(), 4);
-        client.join().unwrap();
-    }
-
-    #[test]
     fn bad_header_falls_back_with_the_bytes() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -5731,7 +3799,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.insert_text("decryption", "none");
         settings.insert_text("fallback", "127.0.0.1:9");
-        let mut inbound = listen(
+        let mut inbound = test_listen(
             &NodeTag::parse("v").unwrap(),
             &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
             &settings,
@@ -5884,7 +3952,7 @@ mod tests {
         settings.insert_text("decryption", "none");
         settings.insert_text("fallback", "127.0.0.1:9");
         settings.insert_text("fallbacks", "path=/api,dest=127.0.0.1:10,xver=1");
-        let mut inbound = listen(
+        let mut inbound = test_listen(
             &NodeTag::parse("v").unwrap(),
             &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(),
             &settings,
@@ -5927,7 +3995,7 @@ mod tests {
         drop(listener);
         let mut settings = Settings::default();
         settings.insert_text("decryption", "none");
-        let mut inbound = listen(&NodeTag::parse("v").unwrap(), &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(), &settings).unwrap();
+        let mut inbound = test_listen(&NodeTag::parse("v").unwrap(), &ListenAddr::v4(Ipv4Addr::LOCALHOST, port).unwrap(), &settings).unwrap();
         for (email, id) in [("alice", ALICE), ("bob", BOB)] {
             let mut account = Settings::default();
             account.insert_text("id", id);
@@ -6276,6 +4344,39 @@ mod tests {
         kept.sort_unstable();
         assert_eq!(kept, [2, 4], "the minute sweep drops the expired session and the one without flows");
         assert!(table.swept.elapsed() < Duration::from_secs(1), "the sweep restarts the minute");
+    }
+
+    fn test_listen(
+        tag: &NodeTag,
+        bind: &ListenAddr,
+        settings: &Settings,
+    ) -> Result<Box<dyn Accept>, OpenError> {
+        let accounts = Arc::new(Users::new(settings, tag, true)?);
+        let default_flow = settings.text("flow").unwrap_or("").to_string();
+        let fallback = load_fallbacks(settings)?;
+        let listener = bind_tcp(bind.socket_addr(), settings).map_err(|_| OpenError::Transport)?;
+        let (ready_tx, ready_rx) = dispatch::channel(settings.dispatch_wake());
+        let shared = accounts.clone();
+        thread::spawn(move || {
+            while let Ok((socket, peer)) = listener.accept() {
+                socket.set_nodelay(true).ok();
+                socket.set_read_timeout(Some(Duration::from_secs(10))).ok();
+                socket.set_write_timeout(Some(Duration::from_secs(10))).ok();
+                let local = socket.local_addr().ok();
+                let Ok(read_socket) = socket.try_clone() else { continue; };
+                let read = Link::Tcp(read_socket);
+                let write = Link::Tcp(socket);
+                let accounts = shared.clone();
+                let ready_tx = ready_tx.clone();
+                let fallback = fallback.clone();
+                thread::spawn(move || {
+                    if let Some(ready) = handshake(read, write, &accounts, &ready_tx, fallback, Vec::new(), Arrival { peer, local, name: String::new(), alpn: String::new() }) {
+                        let _ = ready_tx.send(ready);
+                    }
+                });
+            }
+        });
+        Ok(Box::new(VlessInbound { tag: tag.clone(), default_flow, accounts, ready_rx }))
     }
 
     fn wait_handoff(inbound: &mut dyn Accept) -> Handoff {

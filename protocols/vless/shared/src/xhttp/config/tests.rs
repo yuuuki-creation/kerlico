@@ -1,5 +1,4 @@
 use super::*;
-use crate::xhttp::read_http_head;
 
 fn config(settings: &[(&str, &str)]) -> XhttpConfig {
     XhttpConfig::from_settings(|key| {
@@ -60,13 +59,8 @@ fn packet_metadata_preserves_base_query_and_chunks_header_payload() {
     );
     assert_eq!(lookup(&request.headers)("x-upload-0").unwrap().len(), 64);
     assert_eq!(lookup(&request.headers)("x-upload-1").unwrap().len(), 64);
-    let mut wire = Vec::new();
-    request.write_h1(&mut wire, "example.org").unwrap();
-    let head = read_http_head(&mut wire.as_slice()).unwrap();
-    assert_eq!(head.length, Some(0));
-    assert_eq!(head.header("connection"), None);
     let kind = config
-        .classify(&head.method, &head.target, |name| head.header(name))
+        .classify(&request.method, &request.target, lookup(&request.headers))
         .unwrap();
     assert_eq!(
         kind,
@@ -77,7 +71,7 @@ fn packet_metadata_preserves_base_query_and_chunks_header_payload() {
     );
     assert_eq!(
         config
-            .packet_payload(head.rest.clone(), |name| head.header(name))
+            .packet_payload(Vec::new(), lookup(&request.headers))
             .unwrap(),
         payload
     );
@@ -232,10 +226,29 @@ fn streaming_close_header_and_xray_extra_precedence() {
     assert_eq!(request.method, "PUT");
     assert_eq!(request.target, format!("/x/{session}"));
     assert_eq!(lookup(&request.headers)("content-type"), None);
-    let mut wire = Vec::new();
-    request.write_h1(&mut wire, "myhost").unwrap();
-    let head = read_http_head(&mut wire.as_slice()).unwrap();
-    assert!(head.chunked);
-    assert_eq!(head.header("connection").as_deref(), Some("close"));
-    assert_eq!(head.header("user-agent").as_deref(), Some("test"));
+    assert_eq!(lookup(&request.headers)("user-agent").as_deref(), Some("test"));
+}
+
+#[test]
+fn download_settings_only_accept_reality() {
+    let good = config(&[(
+        "downloadSettings",
+        r#"{"address":"download.example","port":443,"network":"xhttp","security":"reality","realitySettings":{"password":"pub","shortId":"01","serverName":"download.example"}}"#,
+    )]);
+    let settings = good.download_endpoint().unwrap().unwrap();
+    let field = |key: &str| settings.settings.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str());
+    assert_eq!(field("security"), Some("reality"));
+    assert_eq!(field("publicKey"), Some("pub"));
+    for security in ["none", "tls", ""] {
+        let bad = config(&[(
+            "downloadSettings",
+            &format!(r#"{{"address":"download.example","port":443,"network":"xhttp","security":"{security}"}}"#),
+        )]);
+        assert!(bad.download_endpoint().is_err(), "accepted {security:?}");
+    }
+    let tls_settings = config(&[(
+        "downloadSettings",
+        r#"{"address":"download.example","port":443,"network":"xhttp","security":"reality","tlsSettings":{}}"#,
+    )]);
+    assert!(tls_settings.download_endpoint().is_err());
 }

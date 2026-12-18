@@ -16,8 +16,6 @@ mod cases;
 mod h2_probe;
 #[path = "vless_support/mod.rs"]
 mod support;
-#[path = "vless_support/xdrive_mock.rs"]
-mod xdrive_mock;
 
 use std::fs;
 use std::io::{Read, Write};
@@ -30,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use cases::{Carriers, Case, Keys, Network, Payload, Security, ID, INGRESS_ID, ORIGIN_NAME, TLS_NAME};
+use cases::{Carriers, Case, Keys, Network, Payload, Security, ID, ORIGIN_NAME, SHORT_ID, TLS_NAME};
 use support::{
     available_port, localhost, print_logs, run_dir, tcp_connect, write_json, Echo, Process, Result,
     TIMEOUT,
@@ -107,6 +105,55 @@ fn vless_xray_matrix() {
     finish_report("VLESS matrix", runs, &failed, &root);
 }
 
+#[test]
+fn vless_removed_combinations() {
+    use kerlico_shared::{Destination, OpenError, Settings, Transport};
+
+    let root = run_dir("removed").expect("removed combination directory");
+    let case = Case::new("raw", Network::Raw, Security::Reality, Payload::Tcp).vision(false);
+    let mut keys = Keys::generate(&root, &case).expect("keys");
+    keys.decoy = 9;
+    for combination in cases::removed_combinations() {
+        let port = available_port().expect("port");
+        let config = json!({"inbounds": [{
+            "tag": "matrix", "protocol": "vless", "listen": "127.0.0.1", "port": port,
+            "outbound": "native-v4", "rules": [],
+            "settings": {
+                "decryption": combination.encryption, "network": combination.network, "security": combination.security,
+                "flow": combination.flow, "shortId": SHORT_ID,
+                "privateKey": keys.reality_private, "target": format!("127.0.0.1:{}", keys.decoy),
+                "users": [{"email": "matrix-user", "id": ID, "flow": combination.flow}],
+            },
+        }]});
+        let text = config.to_string();
+        assert!(
+            kerlico_server::Server::from_config(&text).is_err(),
+            "{} should be rejected by the Kerlico server",
+            combination.name,
+        );
+
+        let mut settings = Settings::default();
+        for (key, value) in [
+            ("network", combination.network),
+            ("security", combination.security),
+            ("flow", combination.flow),
+            ("encryption", combination.encryption),
+            ("id", ID),
+            ("publicKey", keys.reality_public.as_str()),
+            ("shortId", SHORT_ID),
+            ("serverName", TLS_NAME),
+        ] {
+            settings.insert_text(key, value);
+        }
+        let destination = Destination::new("127.0.0.1", 80, Transport::Tcp).expect("destination");
+        match landing_vless::land("127.0.0.1", 9, &settings, &destination) {
+            Err(OpenError::Settings) => {}
+            Ok(_) => panic!("{} should be rejected by the Kerlico client", combination.name),
+            Err(error) => panic!("{} returned {error:?} instead of Settings", combination.name),
+        }
+    }
+}
+
 fn compare_carriers(case: &str, carriers: &[(Direction, usize)], failures: &mut Vec<String>) {
     let summary: Vec<_> = carriers
         .iter()
@@ -133,40 +180,28 @@ fn compare_carriers(case: &str, carriers: &[(Direction, usize)], failures: &mut 
 /// time can hold a fixed origin port such as UDP 443.
 static FIXED_ORIGIN: Mutex<()> = Mutex::new(());
 
+fn reality_decoy(keys: &mut Keys) -> Result<Echo> {
+    let config = kerlico_vless::server_config(
+        &keys.cert_pem,
+        &keys.key_pem,
+        &["h2".into(), "http/1.1".into()],
+    )
+    .map_err(|_| "make REALITY TLS target")?;
+    let echo = Echo::tcp(Some(config))?;
+    keys.decoy = echo.port;
+    Ok(echo)
+}
+
 fn run_case(xray: &Path, dir: &Path, case: &Case, direction: Direction) -> Result<Option<usize>> {
     let _fixed_origin = (case.payload.origin_port() != 0)
         .then(|| FIXED_ORIGIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     let mut keys = Keys::generate(dir, case)?;
-    let storage = case.mock.map(|service| {
-        xdrive_mock::Mock::start(service, case.security, &keys.cert_pem, &keys.key_pem)
-    }).transpose()?;
-    keys.mock_addr = storage.as_ref().map(|storage| storage.addr);
-    let decoy = if matches!(case.security, Security::Reality) {
-        let config = kerlico_vless::server_config(
-            &keys.cert_pem,
-            &keys.key_pem,
-            &["h2".into(), "http/1.1".into()],
-        )
-        .map_err(|_| "make REALITY TLS target")?;
-        let echo = Echo::tcp(Some(config))?;
-        keys.decoy = echo.port;
-        Some(echo)
-    } else {
-        None
-    };
+    let decoy = reality_decoy(&mut keys)?;
     let origin = if case.payload.udp() {
         let port = case.payload.origin_port();
         Echo::udp(port).map_err(|error| format!("UDP echo origin on port {port}: {error}"))?
     } else {
-        let tls = if case.payload == Payload::InnerTls {
-            Some(
-                kerlico_vless::server_config(&keys.cert_pem, &keys.key_pem, &[])
-                    .map_err(|_| "make inner TLS echo origin")?,
-            )
-        } else {
-            None
-        };
-        Echo::tcp(tls)?
+        Echo::tcp(None)?
     };
     let peer = available_port()?;
     let download = if case.separate_download() {
@@ -179,9 +214,17 @@ fn run_case(xray: &Path, dir: &Path, case: &Case, direction: Direction) -> Resul
     let mut front = available_port()?;
     while front == peer
         || front == origin.port
-        || decoy.as_ref().is_some_and(|target| front == target.port)
+        || front == decoy.port
     {
         front = available_port()?;
+    }
+    let mut kerlico_port = available_port()?;
+    while kerlico_port == front
+        || kerlico_port == peer
+        || kerlico_port == origin.port
+        || kerlico_port == decoy.port
+    {
+        kerlico_port = available_port()?;
     }
 
     let tap = (case.carriers.is_some() || case.counts_carriers())
@@ -189,8 +232,8 @@ fn run_case(xray: &Path, dir: &Path, case: &Case, direction: Direction) -> Resul
         .transpose()?;
     let client_peer = tap.as_ref().map_or(peer, |(port, _)| *port);
     let cone = case.cone;
-    let peers = match direction {
-        Direction::XrayToKerlico => (
+    let peers: Vec<Process> = match direction {
+        Direction::XrayToKerlico => vec![
             start_kerlico(dir, &case.kerlico_server(&keys, peer))?,
             start_xray(
                 xray,
@@ -199,8 +242,8 @@ fn run_case(xray: &Path, dir: &Path, case: &Case, direction: Direction) -> Resul
                 &case.xray_client(&keys, front, client_peer, origin.port),
                 cone,
             )?,
-        ),
-        Direction::KerlicoToXray => (
+        ],
+        Direction::KerlicoToXray => vec![
             start_xray(
                 xray,
                 dir,
@@ -208,9 +251,16 @@ fn run_case(xray: &Path, dir: &Path, case: &Case, direction: Direction) -> Resul
                 &case.xray_server(&keys, peer, origin.port),
                 cone,
             )?,
-            start_kerlico(dir, &case.kerlico_landing(&keys, front, client_peer))?,
-        ),
-        Direction::XrayControl => (
+            start_kerlico(dir, &case.kerlico_landing(&keys, kerlico_port, client_peer))?,
+            start_xray(
+                xray,
+                dir,
+                "xray-client",
+                &case.xray_client(&keys, front, kerlico_port, origin.port),
+                cone,
+            )?,
+        ],
+        Direction::XrayControl => vec![
             start_xray(
                 xray,
                 dir,
@@ -225,27 +275,19 @@ fn run_case(xray: &Path, dir: &Path, case: &Case, direction: Direction) -> Resul
                 &case.xray_client(&keys, front, client_peer, origin.port),
                 cone,
             )?,
-        ),
+        ],
     };
 
-    let inject = matches!(direction, Direction::KerlicoToXray);
-    let rounds = if case.resume { 3 } else { 1 };
-    let traffic = (0..rounds).try_for_each(|round| {
-        let result = if case.payload.udp() {
-            exercise_udp(front, origin.port, inject)
-        } else {
-            exercise_tcp(front, origin.port, inject, case.payload, case.carriers.is_some())
-        };
-        result.map_err(|error| format!("traffic round {}: {error}", round + 1))
-    });
+    let traffic = if case.payload.udp() {
+        exercise_udp(front, origin.port)
+    } else {
+        exercise_tcp(front, origin.port, case.payload, case.carriers.is_some())
+    };
     if case.rejected && traffic.is_ok() {
         return Err("the client delivered a flow it must reject".into());
     }
     if !case.rejected {
         traffic?;
-    }
-    if case.name.starts_with("hysteria-quic-") {
-        exercise_hysteria_http(peer, &case.name)?;
     }
     if download.is_some_and(|used| !used.load(Ordering::Relaxed)) {
         return Err("XHTTP did not use the downloadSettings endpoint".into());
@@ -270,41 +312,8 @@ fn run_case(xray: &Path, dir: &Path, case: &Case, direction: Direction) -> Resul
         check_carriers(&heads.lock().expect("tap"), expected)?;
     }
     drop(peers);
-    if let Some(storage) = storage {
-        storage.verify(!case.payload.udp())?;
-    }
+    drop(decoy);
     Ok(carriers)
-}
-
-fn exercise_hysteria_http(peer: u16, case: &str) -> Result<()> {
-    let tls = kerlico_vless::client_config(&[], true).map_err(|_| "HTTP/3 probe TLS")?;
-    let conn = kerlico_vless::H3Conn::connect(std::net::SocketAddr::from(([127, 0, 0, 1], peer)), tls, TLS_NAME)?;
-    let request = |method: &str, path: &str, authority: &str, headers: &[(&str, &str)]| -> Result<kerlico_vless::H3Stream> {
-        let stream = conn.request(method, path, authority, "https", headers, false)?;
-        stream.finish_write()?;
-        Ok(stream)
-    };
-    let masquerade = case == "hysteria-quic-masquerade-string";
-    let status = if masquerade { 418 } else { 404 };
-    let expected = if masquerade { "matrix Hysteria cover\n" } else { "404 page not found\n" };
-    let mut hidden = request("POST", "/auth", "hysteria", &[("hysteria-auth", "invalid")])?;
-    assert_eq!(hidden.response_status()?, status);
-    let mut body = String::new();
-    hidden.read_to_string(&mut body)?;
-    assert_eq!(body, expected);
-    let headers = [("hysteria-auth", cases::AUTH), ("hysteria-cc-rx", "786432")];
-    let auth = request("POST", "/auth", "hysteria", &headers)?;
-    assert_eq!(auth.response_status()?, 233);
-    assert_eq!(auth.header("hysteria-udp").as_deref(), Some("false"));
-    let rate = if case == "hysteria-quic-negotiated-brutal" { "524288" } else { "0" };
-    assert_eq!(auth.header("hysteria-cc-rx").as_deref(), Some(rate));
-    let mut cover = request("GET", "/cover", TLS_NAME, &[])?;
-    assert_eq!(cover.response_status()?, status);
-    assert_eq!(cover.header("x-cover").as_deref(), masquerade.then_some("matrix"));
-    body.clear();
-    cover.read_to_string(&mut body)?;
-    assert_eq!(body, expected);
-    Ok(())
 }
 
 type CarrierHeads = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -510,42 +519,15 @@ fn open_front(port: u16) -> Result<TcpStream> {
     Ok(tcp_connect(port).map_err(|error| format!("connect front {port}: {error}"))?)
 }
 
-/// Kerlico's ingress, like Xray's inbound, sends the VLESS response only with the first reply
-/// bytes, so the response is read on the first read.
-fn open_ingress(port: u16, origin: u16, udp: bool) -> Result<kerlico_vless::ResponseReader<TcpStream>> {
-    let mut stream = open_front(port)?;
-    // The ingress fixture is VLESS version 0, no addons, a DNS target, and command 1 or 2.
-    let mut request = vec![0];
-    request.extend_from_slice(&INGRESS_ID);
-    request.extend_from_slice(&[0, if udp { 2 } else { 1 }]);
-    request.extend_from_slice(&origin.to_be_bytes());
-    request.extend_from_slice(&[2, ORIGIN_NAME.len() as u8]);
-    request.extend_from_slice(ORIGIN_NAME.as_bytes());
-    stream.write_all(&request)?;
-    Ok(kerlico_vless::ResponseReader::new(stream))
-}
-
-fn exercise_tcp(front: u16, origin: u16, inject: bool, payload: Payload, concurrent: bool) -> Result<()> {
-    if inject {
-        exercise_tcp_over(|| open_ingress(front, origin, false), payload, concurrent)
-    } else {
-        exercise_tcp_over(|| open_front(front), payload, concurrent)
-    }
+fn exercise_tcp(front: u16, origin: u16, payload: Payload, concurrent: bool) -> Result<()> {
+    let _ = origin;
+    exercise_tcp_over(|| open_front(front), payload, concurrent)
 }
 
 fn exercise_tcp_over<S: Read + Write + Send>(open: impl Fn() -> Result<S>, payload: Payload, concurrent: bool) -> Result<()> {
-    use tokio_rustls::rustls::{pki_types::ServerName, ClientConnection, StreamOwned};
     let mut stream = open()?;
     if let Payload::Rounds(rounds) = payload {
         return (0..rounds).try_for_each(|round| tcp_exchange(&mut stream, 17, 33 + round));
-    }
-    if payload == Payload::InnerTls {
-        let tls = kerlico_vless::client_config(&[], true).map_err(|_| "make inner TLS client")?;
-        let client = ClientConnection::new(tls, ServerName::try_from(TLS_NAME)?)
-            .map_err(|error| format!("inner TLS client: {error}"))?;
-        let mut stream = StreamOwned::new(client, stream);
-        return tcp_exchange(&mut stream, 17, 33)
-            .and_then(|_| tcp_exchange(&mut stream, 196_613, 123));
     }
     tcp_exchange(&mut stream, 17, 33)?;
     if payload == Payload::TwoTcp {
@@ -580,43 +562,24 @@ fn tcp_exchange(stream: &mut (impl Read + Write), len: usize, seed: usize) -> Re
     compare(&expected, &bytes, "TCP")
 }
 
-fn exercise_udp(front: u16, origin: u16, inject: bool) -> Result<()> {
+fn exercise_udp(front: u16, origin: u16) -> Result<()> {
+    let _ = origin;
     let sizes = [1, 7171, 39, 4103];
-    if inject {
-        let mut stream = open_ingress(front, origin, true)?;
-        for (index, len) in sizes.into_iter().enumerate() {
-            let expected = pattern(len, index);
-            stream.write_all(&(len as u16).to_be_bytes())?;
-            stream.write_all(&expected)?;
-            let mut prefix = [0; 2];
-            stream
-                .read_exact(&mut prefix)
-                .map_err(|error| format!("receive {len}-byte UDP reply header: {error}"))?;
-            let received = u16::from_be_bytes(prefix) as usize;
-            if received != len {
-                return Err(format!("UDP frame length {received}, expected {len}").into());
-            }
-            let mut bytes = vec![0; received];
-            stream.read_exact(&mut bytes)?;
-            compare(&expected, &bytes, "UDP")?;
+    let socket = UdpSocket::bind(localhost(0))?;
+    socket.connect(localhost(front))?;
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    let mut bytes = [0; 65536];
+    for (index, len) in sizes.into_iter().enumerate() {
+        let expected = pattern(len, index);
+        let written = socket.send(&expected)?;
+        if written != len {
+            return Err(format!("sent {written}/{len} UDP bytes").into());
         }
-    } else {
-        let socket = UdpSocket::bind(localhost(0))?;
-        socket.connect(localhost(front))?;
-        socket.set_read_timeout(Some(TIMEOUT))?;
-        socket.set_write_timeout(Some(TIMEOUT))?;
-        let mut bytes = [0; 65536];
-        for (index, len) in sizes.into_iter().enumerate() {
-            let expected = pattern(len, index);
-            let written = socket.send(&expected)?;
-            if written != len {
-                return Err(format!("sent {written}/{len} UDP bytes").into());
-            }
-            let received = socket
-                .recv(&mut bytes)
-                .map_err(|error| format!("receive {len}-byte UDP reply: {error}"))?;
-            compare(&expected, &bytes[..received], "UDP")?;
-        }
+        let received = socket
+            .recv(&mut bytes)
+            .map_err(|error| format!("receive {len}-byte UDP reply: {error}"))?;
+        compare(&expected, &bytes[..received], "UDP")?;
     }
     Ok(())
 }
@@ -770,8 +733,9 @@ fn vless_xray_xudp_reattach() {
 /// The server keeps the same outbound socket when the carrier changes, and drops it once the
 /// session has waited more than a minute without a carrier.
 fn xudp_reattach(xray: &Path, dir: &Path, direction: Direction) -> Result<()> {
-    let case = Case::new("xudp-reattach", Network::Raw, Security::None, Payload::Udp);
-    let keys = Keys::generate(dir, &case)?;
+    let case = Case::new("xudp-reattach", Network::Raw, Security::Reality, Payload::Udp).vision(false);
+    let mut keys = Keys::generate(dir, &case)?;
+    let _decoy = reality_decoy(&mut keys)?;
     let origin = Echo::udp_source_port()?;
     let peer = available_port()?;
     let tap = Tap::start(peer)?;
@@ -945,8 +909,9 @@ impl SocksUdp {
 }
 
 fn rejection_configs(dir: &Path) -> Result<Vec<(String, Value)>> {
-    let raw = Case::new("raw", Network::Raw, Security::None, Payload::Tcp);
-    let keys = Keys::generate(dir, &raw)?;
+    let raw = Case::new("raw", Network::Raw, Security::Reality, Payload::Tcp).vision(false);
+    let mut keys = Keys::generate(dir, &raw)?;
+    keys.decoy = 20503;
     let client = raw.xray_client(&keys, 20501, 20502, 20503);
     let server = raw.xray_server(&keys, 20502, 20503);
     let mut configs = Vec::new();
@@ -955,31 +920,13 @@ fn rejection_configs(dir: &Path) -> Result<Vec<(String, Value)>> {
         config["outbounds"][0]["streamSettings"]["network"] = json!(network);
         configs.push((format!("reject-vless-{network}"), config));
     }
-    let mut config = client.clone();
+    let mut config = client;
     config["outbounds"][0]["streamSettings"]["security"] = json!("xtls");
     configs.push(("reject-legacy-xtls".into(), config));
-    let mut config = client.clone();
-    config["outbounds"][0]["settings"]["address"] = json!("203.0.113.1");
-    configs.push(("reject-public-cleartext".into(), config));
-    let mut config = client;
-    config["outbounds"][0]["streamSettings"] = json!({"network": "ws", "security": "reality"});
-    configs.push(("reject-ws-reality".into(), config));
 
-    let mut config = server.clone();
+    let mut config = server;
     config["inbounds"][0]["settings"]["users"][0]["flow"] = json!("xtls-rprx-vision-udp443");
     configs.push(("reject-inbound-vision-udp443-suffix".into(), config));
-    let mut config = server;
-    config["inbounds"][0]["streamSettings"] = json!({"network": "xdrive", "xdriveSettings": {"service": "local", "remoteFolder": keys.storage}});
-    configs.push(("reject-xdrive-without-encryption".into(), config));
-
-    let encrypted =
-        Case::new("enc", Network::Raw, Security::None, Payload::Tcp).encryption("native", false);
-    let encrypted_dir = dir.join("encryption-keys");
-    fs::create_dir(&encrypted_dir)?;
-    let keys = Keys::generate(&encrypted_dir, &encrypted)?;
-    let mut config = encrypted.xray_server(&keys, 20502, 20503);
-    config["inbounds"][0]["settings"]["fallbacks"] = json!([{"dest": 20503}]);
-    configs.push(("reject-encryption-with-fallback".into(), config));
     Ok(configs)
 }
 
@@ -1004,8 +951,8 @@ fn run_bridge(xray: &Path, dir: &Path, kerlico: bool) -> Result<()> {
     let udp = Echo::udp(0)?;
     let portal = BridgedPortal::start(xray, dir, kerlico, tcp.port, udp.port)?;
     let (front_tcp, front_udp, carriers) = (portal.front_tcp, portal.front_udp, &portal.carriers);
-    exercise_tcp(front_tcp, tcp.port, false, Payload::Tcp, false)?;
-    exercise_udp(front_udp, udp.port, false)?;
+    exercise_tcp(front_tcp, tcp.port, Payload::Tcp, false)?;
+    exercise_udp(front_udp, udp.port)?;
     settle_carriers(carriers, 1, "light traffic")?;
 
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1049,11 +996,15 @@ struct BridgedPortal {
     front_udp: u16,
     /// Reverse connections the bridge opened to the portal.
     carriers: Arc<AtomicUsize>,
+    _decoy: Echo,
     _processes: [Process; 2],
 }
 
 impl BridgedPortal {
     fn start(xray: &Path, dir: &Path, kerlico: bool, tcp: u16, udp: u16) -> Result<Self> {
+        let case = Case::new("bridge", Network::Raw, Security::Reality, Payload::Tcp).vision(false);
+        let mut keys = Keys::generate(dir, &case)?;
+        let decoy = reality_decoy(&mut keys)?;
         let mut ports = Vec::new();
         while ports.len() < 3 {
             let port = available_port()?;
@@ -1067,7 +1018,10 @@ impl BridgedPortal {
             "log": {"loglevel": "info"},
             "inbounds": [
                 {"tag": "portal-link", "protocol": "vless", "listen": "127.0.0.1", "port": portal,
-                    "settings": {"decryption": "none", "users": [{"id": ID, "reverse": {"tag": "portal-out"}}]}},
+                    "settings": {"decryption": "none", "users": [{"id": ID, "flow": "xtls-rprx-vision", "reverse": {"tag": "portal-out"}}]},
+                    "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
+                        "target": format!("127.0.0.1:{}", keys.decoy), "serverNames": [TLS_NAME],
+                        "privateKey": keys.reality_private, "shortIds": [SHORT_ID]}}},
                 {"tag": "front-tcp", "protocol": "tunnel", "listen": "127.0.0.1", "port": front_tcp,
                     "settings": {"address": ORIGIN_NAME, "port": tcp, "network": "tcp"}},
                 {"tag": "front-udp", "protocol": "tunnel", "listen": "127.0.0.1", "port": front_udp,
@@ -1083,7 +1037,9 @@ impl BridgedPortal {
                 "bridges": [{"tag": "bridge", "address": "127.0.0.1", "port": link,
                     "outbound": "warp-v4",
                     "rules": [{"domain": [format!("full:{ORIGIN_NAME}")], "outbound": "native-v4"}],
-                    "settings": {"id": ID, "encryption": "none"}}],
+                    "settings": {"id": ID, "encryption": "none", "network": "raw", "security": "reality",
+                        "flow": "xtls-rprx-vision", "publicKey": keys.reality_public,
+                        "shortId": SHORT_ID, "serverName": TLS_NAME}}],
             }))?
         } else {
             start_xray(xray, dir, "xray-bridge", &json!({
@@ -1091,7 +1047,10 @@ impl BridgedPortal {
                 "dns": {"hosts": {ORIGIN_NAME: "127.0.0.1"}},
                 "outbounds": [
                     {"tag": "bridge-link", "protocol": "vless", "settings": {"address": "127.0.0.1", "port": link,
-                        "id": ID, "encryption": "none", "reverse": {"tag": "bridge"}}},
+                        "id": ID, "encryption": "none", "flow": "xtls-rprx-vision", "reverse": {"tag": "bridge"}},
+                        "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
+                            "fingerprint": "chrome", "serverName": TLS_NAME,
+                            "password": keys.reality_public, "shortId": SHORT_ID}}},
                     {"tag": "direct", "protocol": "freedom",
                         "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4"}},
                         "settings": {"finalRules": [{"action": "allow", "network": "tcp,udp", "ip": ["127.0.0.1/32"],
@@ -1107,7 +1066,7 @@ impl BridgedPortal {
             }
             thread::sleep(Duration::from_millis(200));
         }
-        Ok(Self { front_tcp, front_udp, carriers, _processes: [portal, bridge] })
+        Ok(Self { front_tcp, front_udp, carriers, _decoy: decoy, _processes: [portal, bridge] })
     }
 }
 
@@ -1128,8 +1087,9 @@ fn vless_xray_xudp_destinations() {
 
     let root = run_dir("xudp-destinations").expect("XUDP directory");
     let xray = xray_binary(&root).expect("pinned Xray peer");
-    let case = Case::new("xudp-destinations", Network::Raw, Security::None, Payload::Udp);
-    let keys = Keys::generate(&root, &case).expect("keys");
+    let case = Case::new("xudp-destinations", Network::Raw, Security::Reality, Payload::Udp).vision(false);
+    let mut keys = Keys::generate(&root, &case).expect("keys");
+    let _decoy = reality_decoy(&mut keys).expect("REALITY decoy");
     let origins = [Echo::udp(0).expect("first origin"), Echo::udp(0).expect("second origin")];
     let peer = available_port().expect("peer port");
     let mut config = case.xray_server(&keys, peer, origins[0].port);
@@ -1138,7 +1098,9 @@ fn vless_xray_xudp_destinations() {
     let _server = start_xray(&xray, &root, "xray-server", &config, true).expect("Xray server");
 
     let mut settings = Settings::default();
-    for (key, value) in [("network", "raw"), ("security", "none"), ("encryption", "none"), ("id", cases::ID)] {
+    for (key, value) in [("network", "raw"), ("security", "reality"), ("encryption", "none"),
+        ("id", cases::ID), ("flow", "xtls-rprx-vision"), ("publicKey", keys.reality_public.as_str()),
+        ("shortId", SHORT_ID), ("serverName", TLS_NAME)] {
         settings.insert_text(key, value);
     }
     let targets = origins
@@ -1171,10 +1133,7 @@ fn vless_xray_udp_size() {
     let xray = xray_binary(&root).expect("pinned Xray peer");
     let mut runs = 0;
     let mut failed = Vec::new();
-    for framing in [SizeFraming::Mux, SizeFraming::Xudp, SizeFraming::Plain] {
-        if skip_privileged_udp(framing.name(), framing.udp_port()) {
-            continue;
-        }
+    for framing in [SizeFraming::Xudp] {
         for direction in [Direction::XrayControl, Direction::XrayToKerlico, Direction::KerlicoToXray] {
             let label = format!("udp-size-{}/{}", framing.name(), direction.name());
             let dir = root.join(&label);
@@ -1192,51 +1151,36 @@ fn vless_xray_udp_size() {
     finish_report("VLESS UDP size", runs, &failed, &root);
 }
 
-/// How the client under test carries its UDP flow, and the largest datagram the client and
-/// the server may each write in it.
+/// Vision carries UDP in a client XUDP carrier of its own, Xray's `v1.mux.cool:666`.
 #[derive(Clone, Copy)]
 enum SizeFraming {
-    /// Sessions on one Mux carrier, which also carries the TCP flow.
-    Mux,
-    /// A client XUDP carrier of its own, Xray's `v1.mux.cool:666`.
     Xudp,
-    /// The UDP command, which both clients keep for port 443 without Mux.
-    Plain,
 }
 
 impl SizeFraming {
     fn name(self) -> &'static str {
         match self {
-            Self::Mux => "mux",
             Self::Xudp => "xudp",
-            Self::Plain => "plain",
         }
     }
 
     fn limits(self) -> (usize, usize) {
         match self {
-            Self::Mux => (XRAY_BUFFER, XRAY_BUFFER),
             Self::Xudp => (XRAY_BUFFER - 666, XRAY_BUFFER),
-            Self::Plain => (XRAY_BUFFER - 2, XRAY_BUFFER - 2),
         }
     }
 
-    fn udp_port(self) -> u16 {
-        if matches!(self, Self::Plain) { 443 } else { 0 }
-    }
-
     fn carriers(self) -> usize {
-        if matches!(self, Self::Mux) { 1 } else { 2 }
+        2
     }
 }
 
 fn udp_size(xray: &Path, dir: &Path, label: &str, framing: SizeFraming, direction: Direction) -> Result<()> {
-    let _fixed_origin = (framing.udp_port() != 0)
-        .then(|| FIXED_ORIGIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    let case = Case::new("udp-size", Network::Raw, Security::None, Payload::Udp);
-    let keys = Keys::generate(dir, &case)?;
+    let case = Case::new("udp-size", Network::Raw, Security::Reality, Payload::Udp).vision(false);
+    let mut keys = Keys::generate(dir, &case)?;
+    let _decoy = reality_decoy(&mut keys)?;
     let tcp = Echo::tcp(None)?;
-    let udp = sized_origin(framing.udp_port())?;
+    let udp = sized_origin(0)?;
     let peer = available_port()?;
     let (link, carriers) = count_tcp_carriers(peer, Duration::from_secs(120))?;
     let _server = if matches!(direction, Direction::XrayToKerlico) {
@@ -1246,14 +1190,12 @@ fn udp_size(xray: &Path, dir: &Path, label: &str, framing: SizeFraming, directio
         config["outbounds"][0]["settings"]["finalRules"][0]["port"] = json!(format!("{},{}", tcp.port, udp.port));
         start_xray(xray, dir, "xray-server", &config, true)?
     };
-    let mux = matches!(framing, SizeFraming::Mux).then(|| json!({"enabled": true}));
     let (mut client, _client) = if matches!(direction, Direction::KerlicoToXray) {
         let mut settings = kerlico_shared::Settings::default();
-        for (key, value) in [("network", "raw"), ("security", "none"), ("encryption", "none"), ("id", cases::ID)] {
+        for (key, value) in [("network", "raw"), ("security", "reality"), ("encryption", "none"),
+            ("id", cases::ID), ("flow", "xtls-rprx-vision"),
+            ("publicKey", keys.reality_public.as_str()), ("shortId", SHORT_ID), ("serverName", TLS_NAME)] {
             settings.insert_text(key, value);
-        }
-        if let Some(mux) = mux {
-            settings.insert_text("mux", mux.to_string());
         }
         (SizeClient::kerlico(link, &settings, tcp.port, udp.port)?, None)
     } else {
@@ -1263,9 +1205,6 @@ fn udp_size(xray: &Path, dir: &Path, label: &str, framing: SizeFraming, directio
             "protocol": "tunnel", "listen": "127.0.0.1", "port": front_tcp,
             "settings": {"address": "127.0.0.1", "port": tcp.port, "network": "tcp"},
         }));
-        if let Some(mux) = mux {
-            config["outbounds"][0]["mux"] = mux;
-        }
         let process = launch_xray(xray, dir, "xray-client", &config, &[])?;
         (SizeClient::xray(front_tcp, front_udp)?, Some(process))
     };
@@ -1472,23 +1411,13 @@ fn vless_xray_h2_params() {
     let xray = xray_binary(&root).expect("pinned Xray peer");
     let mut runs = 0;
     let mut failed = Vec::new();
-    for (name, security) in [("h2c", Security::None), ("tls", Security::Tls("h2"))] {
-        runs += 1;
-        let label = format!("h2-params-{name}");
-        let dir = root.join(&label);
-        let result = fs::create_dir(&dir)
-            .map_err(Into::into)
-            .and_then(|_| h2_params_case(&xray, &dir, security));
-        report(&label, result, &dir, &mut failed);
-    }
-    for permit in [false, true] {
-        runs += 1;
-        let label = format!("h2-prohibited-cipher-permit-{permit}");
-        let dir = root.join(&label);
-        let result = fs::create_dir(&dir).map_err(Into::into)
-            .and_then(|_| h2_prohibited_cipher_case(&xray, &dir, permit));
-        report(&label, result, &dir, &mut failed);
-    }
+    let label = "h2-params-reality".to_string();
+    let dir = root.join(&label);
+    let result = fs::create_dir(&dir)
+        .map_err(Into::into)
+        .and_then(|_| h2_params_case(&xray, &dir));
+    report(&label, result, &dir, &mut failed);
+    runs += 1;
     for enabled in [false, true] {
         runs += 1;
         let label = format!("h2-stalled-write-timeout-{enabled}");
@@ -1507,9 +1436,10 @@ fn h2_write_timeout_case(xray: &Path, dir: &Path, enabled: bool) -> Result<()> {
         let listener = TcpListener::bind(localhost(0))?;
         let origin = listener.local_addr()?.port();
         let params = if enabled { r#"{"WriteByteTimeout":200000000}"# } else { r#"{"WriteByteTimeout":0}"# };
-        let case = Case::new("h2-write-timeout", Network::Xhttp("stream-one"), Security::None, Payload::Tcp)
+        let case = Case::new("h2-write-timeout", Network::Xhttp("stream-one"), Security::Reality, Payload::Tcp)
             .h2_params(params);
-        let keys = Keys::generate(&dir, &case)?;
+        let mut keys = Keys::generate(&dir, &case)?;
+        let _decoy = reality_decoy(&mut keys)?;
         let port = available_port()?;
         let _server = if server == "kerlico" {
             start_kerlico(&dir, &case.kerlico_server(&keys, port))?
@@ -1527,51 +1457,21 @@ fn h2_write_timeout_case(xray: &Path, dir: &Path, enabled: bool) -> Result<()> {
             for _ in 0..h2_probe::WRITE_PROBE_BYTES / chunk.len() { tcp.write_all(&chunk)?; }
             tcp.shutdown(Shutdown::Write)
         });
-        h2_probe::write_timeout(port, origin, enabled).map_err(|err| format!("{server}: {err}"))?;
+        h2_probe::write_timeout(port, origin, enabled, &keys).map_err(|err| format!("{server}: {err}"))?;
     }
     Ok(())
 }
 
-fn h2_prohibited_cipher_case(xray: &Path, dir: &Path, permit: bool) -> Result<()> {
-    for server in ["kerlico", "xray"] {
-        let dir = dir.join(server);
-        fs::create_dir(&dir)?;
-        let params = if permit { r#"{"PermitProhibitedCipherSuites":true}"# } else { r#"{"PermitProhibitedCipherSuites":false}"# };
-        let case = Case::new("h2-cipher-probe", Network::Xhttp("packet-up"), Security::Tls("h2"), Payload::Tcp)
-            .h2_params(params);
-        let keys = Keys::generate(&dir, &case)?;
-        let origin = Echo::tcp(None)?;
-        let port = available_port()?;
-        let _server = if server == "kerlico" {
-            let mut config = case.kerlico_server(&keys, port);
-            let settings = &mut config["inbounds"][0]["settings"];
-            settings["cipherSuites"] = json!(h2_probe::PROHIBITED_CIPHER);
-            settings["minVersion"] = json!("1.2");
-            settings["maxVersion"] = json!("1.2");
-            start_kerlico(&dir, &config)?
-        } else {
-            let mut config = case.xray_server(&keys, port, origin.port);
-            let settings = &mut config["inbounds"][0]["streamSettings"]["tlsSettings"];
-            settings["cipherSuites"] = json!(h2_probe::PROHIBITED_CIPHER);
-            settings["minVersion"] = json!("1.2");
-            settings["maxVersion"] = json!("1.2");
-            start_xray(xray, &dir, "xray-server", &config, false)?
-        };
-        h2_probe::prohibited_cipher(port, permit).map_err(|err| format!("{server}: {err}"))?;
-    }
-    Ok(())
-}
-
-fn h2_params_case(xray: &Path, root: &Path, security: Security) -> Result<()> {
-    let tls = matches!(security, Security::Tls(_));
+fn h2_params_case(xray: &Path, root: &Path) -> Result<()> {
     for (probe, params) in [("defaults", ""), ("limits", h2_probe::LIMIT_PARAMS), ("pings", h2_probe::PING_PARAMS)] {
         let mut hellos = Vec::new();
         for server in ["kerlico", "xray"] {
             let dir = root.join(format!("{probe}-{server}"));
             fs::create_dir(&dir)?;
-            let case = Case::new("h2-probe", Network::Xhttp("packet-up"), security, Payload::Tcp);
+            let case = Case::new("h2-probe", Network::Xhttp("packet-up"), Security::Reality, Payload::Tcp);
             let case = if params.is_empty() { case } else { case.h2_params(params) };
-            let keys = Keys::generate(&dir, &case)?;
+            let mut keys = Keys::generate(&dir, &case)?;
+            let _decoy = reality_decoy(&mut keys)?;
             let origin = Echo::tcp(None)?;
             let peer = available_port()?;
             let _server = if server == "kerlico" {
@@ -1580,15 +1480,15 @@ fn h2_params_case(xray: &Path, root: &Path, security: Security) -> Result<()> {
                 start_xray(xray, &dir, "xray-server", &case.xray_server(&keys, peer, origin.port), false)?
             };
             if probe == "pings" {
-                h2_probe::pings(peer, tls).map_err(|error| format!("{server} pings: {error}"))?;
+                h2_probe::pings(peer, &keys).map_err(|error| format!("{server} pings: {error}"))?;
                 continue;
             }
-            let hello = h2_probe::handshake(&mut h2_probe::Wire::connect(peer, tls)?)
+            let hello = h2_probe::handshake(&mut h2_probe::Wire::connect(peer, &keys)?)
                 .map_err(|error| format!("{server} hello: {error}"))?;
             eprintln!("H2 {probe} {server} {hello:?}");
             if probe == "limits" {
                 h2_probe::expect_limits(&hello).map_err(|error| format!("{server}: {error}"))?;
-                h2_probe::frame_limit(peer, tls, h2_probe::LIMIT_FRAME)
+                h2_probe::frame_limit(peer, &keys, h2_probe::LIMIT_FRAME)
                     .map_err(|error| format!("{server} frame limit: {error}"))?;
             }
             hellos.push(hello);
@@ -1663,7 +1563,7 @@ fn vless_xray_reality_target() {
 }
 
 fn reality_target(xray: &Path, dir: &Path, server: RealityServer, address: DecoyAddress, xver: u8) -> Result<()> {
-    let case = Case::new("reality-target", Network::Raw, Security::Reality, Payload::Tcp);
+    let case = Case::new("reality-target", Network::Raw, Security::Reality, Payload::Tcp).vision(false);
     let keys = Keys::generate(dir, &case)?;
     // Both servers probe the decoy with a TLS client that verifies its certificate and learn nothing
     // from a decoy they do not trust. Go and Kerlico read their root certificates from SSL_CERT_FILE.

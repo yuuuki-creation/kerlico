@@ -196,45 +196,6 @@ fn shadowtls_fallback_relays_on_the_original_target_socket() {
 }
 
 #[test]
-fn plaintext_listener_keeps_authentication_and_carries_real_traffic() {
-    use kerlico_anytls::{tls::Established, Family, Scheme, SchemeCell, Session, Target};
-    let echo = tcp_echo();
-    let port = node(json!({"allow-insecure": true, "certificate": null, "private-key": null}), "native-v4", None);
-    let open = |password| {
-        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let session = Session::client(
-            Established::plaintext(tcp),
-            SchemeCell::new(Scheme::default_scheme()),
-            "",
-            &kerlico_anytls::password_hash(password),
-        ).unwrap();
-        let stream = session.open_stream().unwrap();
-        let mut addr = Vec::new();
-        Target::new(echo.ip().to_string(), echo.port()).encode(Family::Socks, &mut addr).unwrap();
-        (session, stream, addr)
-    };
-    let (session, stream, addr) = open("secret");
-    stream.write(&addr).unwrap();
-    for data in [b"no TLS on this listener".as_slice(), &pattern(48 * 1024, 11)] {
-        stream.write(data).unwrap();
-        let mut out = vec![0u8; data.len()];
-        let mut read = 0;
-        while read < out.len() {
-            let n = stream.read_for(&mut out[read..], Duration::from_secs(2)).unwrap();
-            assert_ne!(n, 0);
-            read += n;
-        }
-        assert_eq!(out, data);
-    }
-    session.close();
-    let (session, stream, addr) = open("wrong");
-    if stream.write(&addr).is_ok() && stream.write(b"must not echo").is_ok() {
-        assert!(!matches!(stream.read_for(&mut [0; 32], Duration::from_secs(2)), Ok(n) if n > 0));
-    }
-    session.close();
-}
-
-#[test]
 fn tcp_streams_and_large_transfers_reach_the_echo() {
     let echo = tcp_echo();
     let port = node(json!({}), "native-v4", None);

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
@@ -16,8 +16,6 @@ use kerlico_shared::{
 use kerlico_wg::{Incoming, PeerId, Pipe, Protocol, Stack};
 use socket2::{Domain, Socket, Type};
 
-mod udp;
-
 const MAX_SESSIONS: usize = 64;
 const MAX_FLOWS: usize = 128;
 
@@ -26,7 +24,6 @@ struct Config {
     tls: Arc<rustls::ServerConfig>,
     subnet: Ipv4Net,
     mtu: u16,
-    udp_client_receive_buffer: Option<std::num::NonZeroU32>,
     users: Mutex<HashMap<UserEmail, Arc<User>>>,
     stopped: AtomicBool,
     next_peer: AtomicU32,
@@ -171,7 +168,7 @@ pub fn listen(
     if settings.keys().any(|key| {
         !matches!(
             key,
-            "ca" | "certificate" | "privateKey" | "subnet" | "transport" | "mtu" | "udpClientReceiveBuffer"
+            "ca" | "certificate" | "privateKey" | "subnet" | "transport" | "mtu"
         )
     }) {
         return Err(OpenError::Settings);
@@ -201,12 +198,7 @@ pub fn listen(
     if !(576..=1500).contains(&mtu) {
         return Err(OpenError::Settings);
     }
-    let receive_buffer: u32 = settings
-        .optional_text("udpClientReceiveBuffer")?
-        .unwrap_or("0")
-        .parse()
-        .map_err(|_| OpenError::Settings)?;
-    if receive_buffer > i32::MAX as u32 {
+    if !matches!(settings.optional_text("transport")?, None | Some("tcp")) {
         return Err(OpenError::Settings);
     }
     let (ready, receive) = dispatch::sync_channel(256, settings.dispatch_wake());
@@ -215,43 +207,22 @@ pub fn listen(
         tls: Arc::new(tls),
         subnet,
         mtu,
-        udp_client_receive_buffer: std::num::NonZeroU32::new(receive_buffer),
         users: Mutex::new(HashMap::new()),
         stopped: AtomicBool::new(false),
         next_peer: AtomicU32::new(0),
         ready,
     });
     let addr = bind.socket_addr();
-    let job: Box<dyn FnOnce() + Send> = match settings.optional_text("transport")?.unwrap_or("udp")
-    {
-        "tcp" => {
-            let socket = bind_socket(addr, Type::STREAM).map_err(|_| OpenError::Transport)?;
-            socket.listen(128).map_err(|_| OpenError::Transport)?;
-            socket
-                .set_nonblocking(true)
-                .map_err(|_| OpenError::Transport)?;
-            let config = config.clone();
-            Box::new(move || tcp_node(socket.into(), config))
-        }
-        "udp" => {
-            let socket: UdpSocket = bind_socket(addr, Type::DGRAM)
-                .map_err(|_| OpenError::Transport)?
-                .into();
-            socket
-                .set_read_timeout(Some(POLL))
-                .map_err(|_| OpenError::Transport)?;
-            socket
-                .set_write_timeout(Some(POLL))
-                .map_err(|_| OpenError::Transport)?;
-            let (wait, wake) = udp::DatagramWait::new(&socket).map_err(|_| OpenError::Transport)?;
-            let config = config.clone();
-            Box::new(move || udp::run(Arc::new(socket), config, wait, wake))
-        }
-        _ => return Err(OpenError::Settings),
-    };
+    let socket = bind_socket(addr).map_err(|_| OpenError::Transport)?;
+    socket.listen(128).map_err(|_| OpenError::Transport)?;
+    socket
+        .set_nonblocking(true)
+        .map_err(|_| OpenError::Transport)?;
+    let listener_config = Arc::clone(&config);
+    let listener: TcpListener = socket.into();
     std::thread::Builder::new()
         .name("openvpn-listener".into())
-        .spawn(job)
+        .spawn(move || tcp_node(listener, listener_config))
         .map_err(|_| OpenError::Transport)?;
     Ok(Box::new(Node {
         config,
@@ -259,19 +230,16 @@ pub fn listen(
     }))
 }
 
-fn bind_socket(addr: SocketAddr, kind: Type) -> io::Result<Socket> {
-    let protocol = if kind == Type::STREAM {
-        socket2::Protocol::TCP
-    } else {
-        socket2::Protocol::UDP
-    };
-    let socket = Socket::new(Domain::for_address(addr), kind, Some(protocol))?;
+fn bind_socket(addr: SocketAddr) -> io::Result<Socket> {
+    let socket = Socket::new(
+        Domain::for_address(addr),
+        Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
-    if kind == Type::STREAM {
-        socket.set_reuse_address(true)?;
-    }
+    socket.set_reuse_address(true)?;
     socket.bind(&addr.into())?;
     Ok(socket)
 }
@@ -305,13 +273,12 @@ fn tcp_node(listener: TcpListener, config: Arc<Config>) {
                         if let Ok(mut peer) =
                             Peer::establish(
                                 Box::new(carrier), addr, &config, wake,
-                                None,
                                 #[cfg(target_os = "linux")]
                                 registration,
                             )
                         {
                             if peer.activate() {
-                                while peer.live() && peer.drive(&config, None, false).is_ok() {}
+                                while peer.live() && peer.drive(&config).is_ok() {}
                             }
                         }
                     })
@@ -331,9 +298,6 @@ struct NodeCarrier {
 }
 
 impl Carrier for NodeCarrier {
-    fn datagrams(&self) -> bool {
-        self.inner.datagrams()
-    }
     fn ipv6(&self) -> bool {
         self.inner.ipv6()
     }
@@ -352,9 +316,6 @@ impl Carrier for NodeCarrier {
 
     fn receive_ready(&mut self) -> io::Result<Option<Vec<u8>>> {
         self.inner.receive_ready()
-    }
-    fn confirm_reset(&mut self) {
-        self.inner.confirm_reset();
     }
 }
 
@@ -377,7 +338,6 @@ impl Peer {
         addr: SocketAddr,
         config: &Arc<Config>,
         wake: impl Fn() + Send + Sync + 'static,
-        udp_peer_id: Option<&AtomicU32>,
         #[cfg(target_os = "linux")] registration: Option<SocketRegistration>,
     ) -> io::Result<Self> {
         let carrier = Box::new(NodeCarrier {
@@ -385,10 +345,9 @@ impl Peer {
             config: config.clone(),
         });
         let mut user = None;
-        let session = kerlico_openvpn::server_with_udp_client_receive_buffer(
+        let session = kerlico_openvpn::server(
             carrier,
             config.tls.clone(),
-            config.udp_client_receive_buffer,
             |certificate| {
                 let fingerprint = kerlico_openvpn::fingerprint(certificate);
                 let users = config.users.lock().expect("OpenVPN users");
@@ -397,11 +356,6 @@ impl Peer {
                     .find(|user| user.fingerprint == fingerprint)
                     .ok_or(io::ErrorKind::PermissionDenied)?;
                 let peer_id = config.next_peer.fetch_add(1, Ordering::Relaxed) % 0xff_ffff;
-                // Route the first P_DATA_V2 packet even if it follows the
-                // PUSH reply before the worker has returned its session.
-                if let Some(slot) = udp_peer_id {
-                    slot.store(peer_id, Ordering::Release);
-                }
                 user = Some(account.clone());
                 Ok(Tunnel {
                     address: account.address,
@@ -446,12 +400,7 @@ impl Peer {
         self.user.live(self.generation)
     }
 
-    fn drive(
-        &mut self,
-        config: &Config,
-        datagrams: Option<(&[udp::Datagram<'_>], bool)>,
-        native_event: bool,
-    ) -> io::Result<()> {
+    fn drive(&mut self, config: &Config) -> io::Result<()> {
         let Self {
             session,
             stack,
@@ -493,30 +442,15 @@ impl Peer {
                 }
             }
         };
-        #[cfg(target_os = "linux")]
-        let tcp_carrier = datagrams.is_none();
-        if !native_event {
-            match datagrams {
-                Some((batch, handshake)) => {
-                    session.receive_datagrams(
-                        batch.iter().map(|(_, frame)| *frame),
-                        handshake,
-                        receive,
-                    )?;
-                }
-                None => session.receive_batch(FRAME_BATCH, receive)?,
-            }
-        }
+        session.receive_batch(FRAME_BATCH, receive)?;
         if !live() {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
         #[cfg(target_os = "linux")]
-        let native_ready = native_event
-            || (tcp_carrier
-                && registration.as_ref().is_some_and(|registry| {
-                    registry.take_datagram_peers(ready_peers);
-                    !ready_peers.is_empty()
-                }));
+        let native_ready = registration.as_ref().is_some_and(|registry| {
+            registry.take_datagram_peers(ready_peers);
+            !ready_peers.is_empty()
+        });
         #[cfg(not(target_os = "linux"))]
         let native_ready = false;
         let mut flush = |packets: &mut Vec<Vec<u8>>| {
@@ -536,11 +470,7 @@ impl Peer {
                 }
             }
         };
-        if native_event {
-            stack.poll_udp(true, emit);
-        } else {
-            stack.poll_with_udp(native_ready, offer, emit);
-        }
+        stack.poll_with_udp(native_ready, offer, emit);
         sent?;
         flush(packets)
     }
@@ -681,7 +611,6 @@ mod tests {
             tls: Arc::new(kerlico_openvpn::server_tls(&cert, &cert, &key)?),
             subnet: "10.0.0.1/24".parse().unwrap(),
             mtu: 1400,
-            udp_client_receive_buffer: None,
             users: Mutex::new(HashMap::from([(user.email.clone(), user)])),
             stopped: AtomicBool::new(false),
             next_peer: AtomicU32::new(0),
@@ -700,7 +629,6 @@ mod tests {
             change: Option<(Arc<User>, bool)>,
         }
         impl Carrier for CarrierQueue {
-            fn datagrams(&self) -> bool { false }
             fn ipv6(&self) -> bool { false }
             fn send(&mut self, frame: &[u8]) -> io::Result<()> {
                 self.send.send(frame.to_vec()).map_err(|_| io::ErrorKind::BrokenPipe.into())
@@ -708,8 +636,7 @@ mod tests {
             fn receive(&mut self) -> io::Result<Option<Vec<u8>>> {
                 let frame = self.receive.recv_timeout(std::time::Duration::from_secs(3))
                     .map_err(|_| io::ErrorKind::TimedOut)?;
-                if matches!(kerlico_openvpn::DatagramHeader::parse(&frame),
-                            Some(kerlico_openvpn::DatagramHeader::Data(_))) {
+                if frame.first().is_some_and(|opcode| opcode >> 3 == 9) {
                     if let Some((user, remove)) = self.change.take() {
                         if remove {
                             user.revoked.store(true, Ordering::Release);
@@ -735,7 +662,7 @@ mod tests {
             });
             let addr = "127.0.0.1:1194".parse().unwrap();
             let mut peer = Peer::establish(
-                Box::new(server), addr, &node.config, || {}, None,
+                Box::new(server), addr, &node.config, || {},
                 #[cfg(target_os = "linux")]
                 None,
             )?;
@@ -755,7 +682,7 @@ mod tests {
             session.send(&packet(53))?;
             // The client's final control acknowledgments may precede the data.
             let result = loop {
-                let result = peer.drive(&node.config, None, false);
+                let result = peer.drive(&node.config);
                 if !peer.live() || result.is_err() {
                     break result;
                 }
@@ -764,106 +691,6 @@ mod tests {
             assert_eq!(count.load(Ordering::Relaxed), 1);
             assert!(result.is_err());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn udp_reconnect_from_same_socket_keeps_old_peer_until_authenticated() -> io::Result<()> {
-        use kerlico_openvpn::UdpCarrier;
-        use std::time::{Duration, Instant};
-
-        const TIMEOUT: Duration = Duration::from_secs(4);
-
-        struct Client {
-            udp: UdpCarrier,
-            deadline: Instant,
-            previous: Option<Session>,
-            first_reset: Arc<Mutex<Option<Vec<u8>>>>,
-        }
-        impl Carrier for Client {
-            fn datagrams(&self) -> bool {
-                true
-            }
-            fn ipv6(&self) -> bool {
-                false
-            }
-            fn send(&mut self, frame: &[u8]) -> io::Result<()> {
-                if kerlico_openvpn::is_initial_reset(frame) {
-                    self.first_reset.lock().unwrap().get_or_insert_with(|| frame.to_vec());
-                }
-                self.udp.send(frame)
-            }
-            fn receive(&mut self) -> io::Result<Option<Vec<u8>>> {
-                if Instant::now() >= self.deadline {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                let frame = self.udp.receive()?;
-                if frame.as_ref().is_some_and(|f| f.first() == Some(&(8 << 3))) {
-                    // The new SERVER_RESET has arrived, but the server has not
-                    // seen the new client certificate or any TLS data yet.
-                    if let Some(mut old) = self.previous.take() {
-                        old.send(&packet(54))?;
-                    }
-                }
-                Ok(frame)
-            }
-        }
-
-        let (node, cert, key) = test_node()?;
-        let config = node.config.clone();
-        let server = Arc::new(UdpSocket::bind("127.0.0.1:0")?);
-        server.set_read_timeout(Some(POLL))?;
-        let socket = UdpSocket::bind("127.0.0.1:0")?;
-        socket.connect(server.local_addr()?)?;
-        let (wait, wake) = udp::DatagramWait::new(&server)?;
-        let worker = std::thread::spawn(move || udp::run(server, config, wait, wake));
-        let first_reset = Arc::new(Mutex::new(None));
-        let connect = |previous| {
-            let client = Client {
-                udp: UdpCarrier::new(socket.try_clone()?)?,
-                deadline: Instant::now() + TIMEOUT,
-                previous,
-                first_reset: first_reset.clone(),
-            };
-            let tls = kerlico_openvpn::client_tls(&cert, &cert, &key)?;
-            kerlico_openvpn::client(Box::new(client), Arc::new(tls), "localhost")
-        };
-        let mut first = connect(None)?;
-        first.send(&packet(53))?;
-        assert_eq!(node.ready.recv_timeout(TIMEOUT).unwrap().generation, 1);
-        let mut second = connect(Some(first))?;
-        assert_eq!(node.ready.recv_timeout(TIMEOUT).unwrap().generation, 1);
-        second.send(&packet(55))?;
-        assert_eq!(node.ready.recv_timeout(TIMEOUT).unwrap().generation, 2);
-
-        // A delayed reset from the first generation and an unrelated reset
-        // must not displace the second peer or pin the third to a stale reply.
-        let mut reset = first_reset.lock().unwrap().clone().unwrap();
-        socket.send(&reset)?;
-        reset[1] ^= 1;
-        socket.send(&reset)?;
-        let mut third = connect(Some(second))?;
-        assert_eq!(node.ready.recv_timeout(TIMEOUT).unwrap().generation, 2);
-        third.send(&packet(56))?;
-        assert_eq!(node.ready.recv_timeout(TIMEOUT).unwrap().generation, 3);
-
-        let unknown = rcgen::generate_simple_self_signed(vec!["other".into()]).unwrap();
-        let tls = kerlico_openvpn::client_tls(
-            &cert,
-            &unknown.cert.pem(),
-            &unknown.key_pair.serialize_pem(),
-        )?;
-        let denied = Client {
-            udp: UdpCarrier::new(socket.try_clone()?)?,
-            deadline: Instant::now() + Duration::from_millis(500),
-            previous: None,
-            first_reset,
-        };
-        assert!(kerlico_openvpn::client(Box::new(denied), Arc::new(tls), "localhost").is_err());
-        third.send(&packet(57))?;
-        assert_eq!(node.ready.recv_timeout(TIMEOUT).unwrap().generation, 3);
-        drop(node);
-        worker.join().unwrap();
         Ok(())
     }
 
@@ -906,4 +733,28 @@ mod tests {
         assert_eq!(delivered.write_to_user(b"late"), Err(PlaneFault::Closed));
         Ok(())
     }
+    #[test]
+    fn only_the_tcp_carrier_is_accepted() {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = identity.cert.pem();
+        let key = identity.key_pair.serialize_pem();
+        let bind = ListenAddr::v4(Ipv4Addr::LOCALHOST, 9).unwrap();
+        let mut settings = Settings::default();
+        settings.insert_text("ca", &cert);
+        settings.insert_text("certificate", &cert);
+        settings.insert_text("privateKey", &key);
+        settings.insert_text("subnet", "10.8.0.1/24");
+        settings.insert_text("transport", "udp");
+        assert!(matches!(
+            listen(&NodeTag::parse("vpn").unwrap(), &bind, &settings),
+            Err(OpenError::Settings)
+        ));
+        settings.insert_text("transport", "tcp");
+        settings.insert_text("udpClientReceiveBuffer", "1");
+        assert!(matches!(
+            listen(&NodeTag::parse("vpn").unwrap(), &bind, &settings),
+            Err(OpenError::Settings)
+        ));
+    }
+
 }

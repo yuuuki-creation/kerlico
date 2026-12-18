@@ -30,7 +30,7 @@ type Reply = (String, u16, Vec<u8>);
 /// Settings that only fail when a carrier is dialed still fail on the first flow.
 pub(crate) fn upstream(peer: &PeerAddr, settings: &Settings) -> Result<Arc<dyn Upstream>, OpenError> {
     let flow = Flow::parse(settings)?;
-    let policy = mux::Policy::parse(settings, settings.text("network").ok() == Some("xdrive"))?;
+    let policy = mux::Policy::parse(settings)?;
     parse_id(settings.text("id")?).map_err(|_| OpenError::Settings)?;
     settings.text("encryption")?;
     Ok(Arc::new(Endpoint {

@@ -1,11 +1,13 @@
-//! Raw HTTP/2 client used to compare how two servers apply the same `h2Params`.
+//! Raw HTTP/2 client over REALITY used to compare how two servers apply the same `h2Params`.
 
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use super::cases::{ID, TLS_NAME};
+use kerlico_vless::{AppReader, AppWriter, RealityDuplex};
+
+use super::cases::{Keys, ID, SHORT_ID, TLS_NAME};
 use super::support::{localhost, tcp_connect, Result};
 
 pub const LIMIT_PARAMS: &str = r#"{"MaxConcurrentStreams":7,"MaxReadFrameSize":32768,"MaxDecoderHeaderTableSize":8192,"MaxReceiveBufferPerStream":524288,"MaxReceiveBufferPerConnection":2097152}"#;
@@ -21,90 +23,60 @@ const DATA: u8 = 0;
 const HEADERS: u8 = 1;
 pub const WRITE_PROBE_BYTES: usize = 8 * 1024 * 1024;
 
-pub enum Wire {
-    Plain(TcpStream),
-    Tls(kerlico_vless::TlsLink),
-    Advanced {
-        socket: TcpStream,
-        read: kerlico_vless::AdvancedTlsRead<TcpStream>,
-        write: kerlico_vless::AdvancedTlsWrite<TcpStream>,
-    },
+pub struct Wire {
+    duplex: RealityDuplex<AppReader<TcpStream>, AppWriter<TcpStream>>,
 }
 
-pub const PROHIBITED_CIPHER: &str = "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA";
-
 impl Wire {
-    pub fn connect(port: u16, tls: bool) -> Result<Self> {
-        let tcp = tcp_connect(port)?;
-        if !tls {
-            return Ok(Self::Plain(tcp));
-        }
-        let config = kerlico_vless::client_config(&["h2".to_owned()], true).map_err(|_| "h2 probe TLS config")?;
-        Ok(Self::Tls(kerlico_vless::connect_tls(tcp, config, TLS_NAME)?))
+    pub fn connect(port: u16, keys: &Keys) -> Result<Self> {
+        Self::connect_tcp(tcp_connect(port)?, keys)
     }
 
-    fn wait(&self, timeout: Duration) {
-        match self {
-            Self::Plain(tcp) => {
-                let _ = tcp.set_read_timeout(Some(timeout));
-            }
-            Self::Tls(link) => link.set_timeout(Some(timeout)),
-            Self::Advanced { socket, .. } => { let _ = socket.set_read_timeout(Some(timeout)); }
+    pub fn connect_tcp(tcp: TcpStream, keys: &Keys) -> Result<Self> {
+        let public = kerlico_vless::decode_reality_key(&keys.reality_public).ok_or("reality public key")?;
+        let short_id = kerlico_vless::decode_short_id(SHORT_ID).ok_or("reality short id")?;
+        let offer = kerlico_vless::reality_offer_fingerprint(&public, &short_id, TLS_NAME, &["h2".to_owned()], "chrome")?;
+        let mut reader = tcp.try_clone()?;
+        let mut writer = tcp;
+        writer.write_all(&offer.record)?;
+        writer.flush()?;
+        let verifier = kerlico_vless::RealityDecoyVerifier::from_pem_roots(&keys.cert_pem)?;
+        let flight = match kerlico_vless::read_server_flight_or_decoy(&mut reader, &offer, &public, None, &verifier, TLS_NAME)? {
+            kerlico_vless::RealityClientResult::Verified(flight) => flight,
+            kerlico_vless::RealityClientResult::Decoy(_) => return Err("REALITY authentication failed".into()),
+        };
+        if flight.alpn.as_deref().is_some_and(|protocol| protocol != b"h2") {
+            return Err("REALITY did not select h2".into());
         }
+        writer.write_all(&flight.finished)?;
+        writer.flush()?;
+        Ok(Self {
+            duplex: RealityDuplex::new(
+                kerlico_vless::reality_reader(reader, flight.read),
+                kerlico_vless::reality_writer(writer, flight.write),
+            ),
+        })
+    }
+
+    fn wait(&mut self, timeout: Duration) {
+        self.duplex.set_timeout(timeout);
     }
 }
 
 impl Read for Wire {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(tcp) => tcp.read(buf),
-            Self::Tls(link) => link.read(buf),
-            Self::Advanced { read, .. } => read.read(buf),
-        }
+        self.duplex.read(buf)
     }
 }
 
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(tcp) => tcp.write(buf),
-            Self::Tls(link) => link.write(buf),
-            Self::Advanced { write, .. } => write.write(buf),
-        }
+        self.duplex.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Plain(tcp) => tcp.flush(),
-            Self::Tls(link) => link.flush(),
-            Self::Advanced { write, .. } => write.flush(),
-        }
+        self.duplex.flush()
     }
-}
-
-pub fn prohibited_cipher(port: u16, permit: bool) -> Result<()> {
-    let tcp = tcp_connect(port)?;
-    let options = kerlico_vless::AdvancedTlsOptions {
-        allow_insecure: true, fingerprint: "unsafe".into(), alpn: vec!["h2".into()],
-        min_version: "1.2".into(), max_version: "1.2".into(), cipher_suites: PROHIBITED_CIPHER.into(),
-        ..Default::default()
-    };
-    let config = kerlico_vless::advanced_client_config(&options)?;
-    let (read, write) = kerlico_vless::connect_advanced_tls_over(tcp.try_clone()?, tcp.try_clone()?, config, TLS_NAME)?;
-    let mut wire = Wire::Advanced { socket: tcp, read, write };
-    if permit { handshake(&mut wire)?; return Ok(()); }
-    wire.wait(Duration::from_secs(3));
-    // Xray can answer before reading the preface; Kerlico needs it to distinguish H1 from H2.
-    let _ = wire.write_all(kerlico_vless::HTTP2_PREFACE);
-    let frame = loop {
-        let frame = read_frame(&mut wire)?;
-        if frame.kind != SETTINGS { break frame; }
-    };
-    let code = frame.payload.get(4..8).map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()));
-    if frame.kind != GOAWAY || frame.stream != 0 || code != Some(0x0c) {
-        return Err(format!("expected GOAWAY INADEQUATE_SECURITY, received frame type {} and error {code:?}", frame.kind).into());
-    }
-    Ok(())
 }
 
 struct Frame {
@@ -151,12 +123,14 @@ fn closed(error: &io::Error) -> bool {
 
 /// Keep H2 flow control open while stopping the TCP reads long enough to fill
 /// the server's socket. The zero-timeout control must deliver every byte.
-pub fn write_timeout(port: u16, origin: u16, enabled: bool) -> Result<()> {
+pub fn write_timeout(port: u16, origin: u16, enabled: bool, keys: &Keys) -> Result<()> {
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     socket.set_recv_buffer_size(64 * 1024)?;
     socket.connect_timeout(&localhost(port).into(), Duration::from_secs(3))?;
     socket.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let mut wire = Wire::Plain(socket.into());
+    let tcp: TcpStream = socket.into();
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut wire = Wire::connect_tcp(tcp, keys)?;
     wire.wait(Duration::from_secs(5));
     wire.write_all(kerlico_vless::HTTP2_PREFACE)?;
     let window = 16u32 * 1024 * 1024;
@@ -259,8 +233,8 @@ pub fn expect_limits(hello: &Hello) -> std::result::Result<(), String> {
 }
 
 /// A frame of exactly the advertised size is ignored as an unknown type. One byte more ends the connection.
-pub fn frame_limit(port: u16, tls: bool, limit: usize) -> Result<()> {
-    let mut wire = Wire::connect(port, tls)?;
+pub fn frame_limit(port: u16, keys: &Keys, limit: usize) -> Result<()> {
+    let mut wire = Wire::connect(port, keys)?;
     handshake(&mut wire)?;
     write_frame(&mut wire, 0xfa, 0, 0, &vec![0; limit])?;
     write_frame(&mut wire, PING, 0, 0, b"12345678")?;
@@ -274,7 +248,7 @@ pub fn frame_limit(port: u16, tls: bool, limit: usize) -> Result<()> {
         }
     }
 
-    let mut wire = Wire::connect(port, tls)?;
+    let mut wire = Wire::connect(port, keys)?;
     handshake(&mut wire)?;
     let _ = write_frame(&mut wire, 0xfa, 0, 0, &vec![0; limit + 1]);
     wire.wait(Duration::from_secs(3));
@@ -301,8 +275,8 @@ fn next_ping(wire: &mut Wire, within: Duration) -> Result<Vec<u8>> {
 }
 
 /// An idle connection gets pinged. An unanswered ping closes it and an answered one keeps it alive.
-pub fn pings(port: u16, tls: bool) -> Result<()> {
-    let mut wire = Wire::connect(port, tls)?;
+pub fn pings(port: u16, keys: &Keys) -> Result<()> {
+    let mut wire = Wire::connect(port, keys)?;
     handshake(&mut wire)?;
     next_ping(&mut wire, Duration::from_secs(3))?;
     wire.wait(Duration::from_secs(3));
@@ -314,7 +288,7 @@ pub fn pings(port: u16, tls: bool) -> Result<()> {
         }
     }
 
-    let mut wire = Wire::connect(port, tls)?;
+    let mut wire = Wire::connect(port, keys)?;
     handshake(&mut wire)?;
     for round in 0..2 {
         let data = next_ping(&mut wire, Duration::from_secs(3)).map_err(|error| format!("ping {round}: {error}"))?;

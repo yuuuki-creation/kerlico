@@ -3,10 +3,8 @@
 
 pub mod addr;
 pub mod frame;
-pub mod jls;
 pub mod padding;
 mod queue;
-pub mod rest;
 pub mod session;
 pub mod shadow;
 pub mod tls;

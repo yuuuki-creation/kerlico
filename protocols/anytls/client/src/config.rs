@@ -16,9 +16,7 @@ pub(crate) const KEYS: &[&str] = &[
     "ech-opts",
     "certificate",
     "private-key",
-    "jls-opts",
     "shadow-tls-opts",
-    "restls-opts",
     "udp",
     "client-metadata",
     "idle-session-check-interval",
@@ -31,9 +29,7 @@ pub(crate) struct Plan {
     pub(crate) password: String,
     pub(crate) sni: String,
     pub(crate) tls: ClientTls,
-    pub(crate) jls: Option<Jls>,
     pub(crate) shadow: Option<Shadow>,
-    pub(crate) rest: Option<Rest>,
     pub(crate) alpn_given: bool,
     pub(crate) udp: bool,
     pub(crate) metadata: String,
@@ -45,24 +41,9 @@ pub(crate) struct Plan {
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct Jls {
-    pub(crate) username: String,
-    pub(crate) password: String,
-}
-
-#[derive(Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
 pub(crate) struct Shadow {
     pub(crate) password: String,
     pub(crate) version: u8,
-}
-
-#[derive(Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub(crate) struct Rest {
-    pub(crate) password: String,
-    pub(crate) version_hint: String,
-    pub(crate) restls_script: String,
 }
 
 impl Plan {
@@ -93,21 +74,10 @@ impl Plan {
             _ => return Err(OpenError::Settings),
         };
         let (ech_config, ech_dns_name) = settings.optional_text("ech-opts")?.map(parse_ech).transpose()?.unwrap_or_default();
-        let jls = settings.optional_text("jls-opts")?
-            .map(|json| serde_json::from_str::<Jls>(json).map_err(|_| OpenError::Settings))
-            .transpose()?
-            .filter(|jls| !jls.username.is_empty() || !jls.password.is_empty());
         let shadow = settings.optional_text("shadow-tls-opts")?
             .map(|json| serde_json::from_str::<Shadow>(json).map_err(|_| OpenError::Settings))
             .transpose()?
             .filter(|shadow| !shadow.password.is_empty() || shadow.version != 0);
-        let rest = settings.optional_text("restls-opts")?
-            .map(|json| serde_json::from_str::<Rest>(json).map_err(|_| OpenError::Settings))
-            .transpose()?
-            .filter(|rest| !rest.password.is_empty() || !rest.version_hint.is_empty() || !rest.restls_script.is_empty());
-        if [jls.is_some(), shadow.is_some(), rest.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
-            return Err(OpenError::Settings);
-        }
         let tls = ClientTls {
             alpn,
             insecure: flag(settings, "skip-cert-verify")?,
@@ -134,9 +104,7 @@ impl Plan {
             password,
             sni,
             tls,
-            jls,
             shadow,
-            rest,
             alpn_given: alpn_value.is_some(),
             udp: flag(settings, "udp")?,
             metadata: settings.optional_text("client-metadata")?.unwrap_or("").to_string(),
@@ -234,5 +202,8 @@ mod tests {
         assert!(Plan::parse("h", &settings(&[("password", "p"), ("client-fingerprint", "chrome")])).is_ok());
         assert!(Plan::parse("h", &settings(&[("password", "p"), ("udp", "yes")])).is_err());
         assert!(Plan::parse("h", &settings(&[("password", "p"), ("fingerprint", "chrome")])).is_err());
+        for key in ["jls-opts", "restls-opts", "allow-insecure"] {
+            assert!(Plan::parse("h", &settings(&[("password", "p"), (key, "{}")])).is_err(), "{key}");
+        }
     }
 }

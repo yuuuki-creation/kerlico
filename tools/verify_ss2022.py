@@ -261,6 +261,7 @@ def mieru_landing(paths, root, origins, stock, transport):
 
 def vless_landing(paths, root, origins, stock, mux):
     from verify_ss2022_chacha import udp_session_isolation
+    from verify_vless_client import Decoy, Keys, NAME, SHORT_ID
 
     label = f"{'xray' if stock else 'kerlico'}-vless-{'mux' if mux else 'xudp'}"
     folder = root / label
@@ -268,34 +269,48 @@ def vless_landing(paths, root, origins, stock, mux):
     port, = fixtures.free_ports(1)
     user = "b83ad2e1-a41a-435d-a352-1edc9e388153"
     config = folder / "vless.json"
-    if stock:
-        fixtures.write_json(config, {"log": {"loglevel": "warning"}, "inbounds": [
-            {"protocol": "vless", "listen": "127.0.0.1", "port": port,
-             "settings": {"decryption": "none", "clients": [{"id": user}]}}],
-            "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [
-                {"action": "allow", "network": "tcp,udp", "ip": ["127.0.0.1/32"]}]}}]})
-        command = [paths.vless_peer, "run", "-c", config]
-    else:
-        fixtures.write_json(config, {"warp": {"secretKey": "invalid"}, "inbounds": [
-            {"protocol": "vless", "tag": "test", "listen": "127.0.0.1", "port": port,
-             "outbound": "native-v4", "settings": {"decryption": "none",
-                 "users": [{"email": "test", "id": user}]}}]})
-        command = [paths.server, config]
-    landing = {"protocol": "vless", "address": "127.0.0.1", "port": port,
-               "settings": {"network": "raw", "security": "none", "id": user,
-                            "encryption": "none", "mux": mux}}
-    with fixtures.managed(command, folder, "vless") as process:
-        fixtures.wait_for(process, lambda: fixtures.ports_ready([port]))
-        run(paths, root, origins, f"ss2022-landing-to-{label}", "2022-blake3-aes-128-gcm",
-            landing=landing, allow_lost_half_close=stock or mux)
-        ingress, = fixtures.free_ports(1)
-        key = bytes(range(31, 63))
-        serve = server(paths, folder / "isolation.json", ingress, "2022-blake3-chacha20-poly1305",
-                       None, [("test", secret(32, 31))], False, landing)
-        with fixtures.managed(serve, folder, "isolation") as process:
-            fixtures.wait_for(process, lambda: fixtures.ports_ready([ingress]))
-            udp_session_isolation(ingress, key, origins)
-        print(f"PASS same outer UDP socket stays isolated through {label}", flush=True)
+    keys = Keys(paths.vless_peer, folder)
+    decoy = Decoy(keys)
+    try:
+        if stock:
+            fixtures.write_json(config, {"log": {"loglevel": "warning"}, "inbounds": [
+                {"protocol": "vless", "listen": "127.0.0.1", "port": port,
+                 "settings": {"decryption": "none",
+                              "users": [{"id": user, "flow": "xtls-rprx-vision"}]},
+                 "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
+                     "target": f"127.0.0.1:{decoy.port}", "serverNames": [NAME],
+                     "privateKey": keys.private, "shortIds": [SHORT_ID]}}}],
+                "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [
+                    {"action": "allow", "network": "tcp,udp", "ip": ["127.0.0.1/32"]}]}}]})
+            command = [paths.vless_peer, "run", "-c", config]
+        else:
+            fixtures.write_json(config, {"warp": {"secretKey": "invalid"}, "inbounds": [
+                {"protocol": "vless", "tag": "test", "listen": "127.0.0.1", "port": port,
+                 "outbound": "native-v4", "settings": {
+                     "decryption": "none", "network": "raw", "security": "reality",
+                     "flow": "xtls-rprx-vision", "shortId": SHORT_ID,
+                     "privateKey": keys.private, "target": f"127.0.0.1:{decoy.port}",
+                     "users": [{"email": "test", "id": user, "flow": "xtls-rprx-vision"}]}}]})
+            command = [paths.server, config]
+        landing = {"protocol": "vless", "address": "127.0.0.1", "port": port,
+                   "settings": {"network": "raw", "security": "reality", "id": user,
+                                "encryption": "none", "flow": "xtls-rprx-vision",
+                                "publicKey": keys.public, "shortId": SHORT_ID,
+                                "serverName": NAME, "mux": mux}}
+        with fixtures.managed(command, folder, "vless") as process:
+            fixtures.wait_for(process, lambda: fixtures.ports_ready([port]))
+            run(paths, root, origins, f"ss2022-landing-to-{label}", "2022-blake3-aes-128-gcm",
+                landing=landing, allow_lost_half_close=stock or mux)
+            ingress, = fixtures.free_ports(1)
+            key = bytes(range(31, 63))
+            serve = server(paths, folder / "isolation.json", ingress, "2022-blake3-chacha20-poly1305",
+                           None, [("test", secret(32, 31))], False, landing)
+            with fixtures.managed(serve, folder, "isolation") as process:
+                fixtures.wait_for(process, lambda: fixtures.ports_ready([ingress]))
+                udp_session_isolation(ingress, key, origins)
+            print(f"PASS same outer UDP socket stays isolated through {label}", flush=True)
+    finally:
+        decoy.close()
 
 
 def main():
@@ -344,9 +359,8 @@ def main():
                 for stock in (True, False):
                     mieru_landing(args, root, origins, stock, transport)
         if args.vless_peer:
-            for mux in (False, True):
-                for stock in (True, False):
-                    vless_landing(args, root, origins, stock, mux)
+            for stock in (True, False):
+                vless_landing(args, root, origins, stock, False)
         if args.reference:
             methods = dict(METHODS)
             if args.reference_extra:

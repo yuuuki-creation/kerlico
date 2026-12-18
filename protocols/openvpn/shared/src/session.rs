@@ -126,29 +126,6 @@ impl Session {
         )
     }
 
-    /// Process datagrams already read by the listener. The first drive can
-    /// also drain traffic that arrived at the handshake worker.
-    pub fn receive_datagrams<'a>(
-        &mut self,
-        datagrams: impl IntoIterator<Item = &'a [u8]>,
-        mut drain_handshake: bool,
-        deliver: impl FnMut(Vec<u8>),
-    ) -> io::Result<()> {
-        let mut datagrams = datagrams.into_iter();
-        self.receive_from(
-            |carrier| {
-                if drain_handshake {
-                    if let Some(frame) = carrier.receive_ready()? {
-                        return Ok(Some(frame));
-                    }
-                    drain_handshake = false;
-                }
-                Ok(datagrams.next().map(<[u8]>::to_vec))
-            },
-            deliver,
-        )
-    }
-
     fn receive_from(
         &mut self,
         mut next: impl FnMut(&mut dyn Carrier) -> io::Result<Option<Vec<u8>>>,
@@ -161,7 +138,6 @@ impl Session {
         if now - self.last_write >= KEEPALIVE {
             self.send_data(&PING)?;
         }
-        self.link.retransmit()?;
         let mut authenticated = false;
         while let Some(frame) = next(&mut *self.link.carrier)? {
             if let Some(frame) = self.link.on_frame(frame)? {
@@ -221,16 +197,6 @@ pub fn server(
     tls: Arc<ServerConfig>,
     authenticate: impl FnOnce(&[u8]) -> io::Result<Tunnel>,
 ) -> io::Result<Session> {
-    server_with_udp_client_receive_buffer(carrier, tls, None, authenticate)
-}
-
-/// Push an explicitly configured OpenVPN rcvbuf option to UDP clients.
-pub fn server_with_udp_client_receive_buffer(
-    carrier: Box<dyn Carrier>,
-    tls: Arc<ServerConfig>,
-    receive_buffer: Option<std::num::NonZeroU32>,
-    authenticate: impl FnOnce(&[u8]) -> io::Result<Tunnel>,
-) -> io::Result<Session> {
     let tls = ServerConnection::new(tls).map_err(io::Error::other)?;
     let mut link = Link::new(carrier, tls.into(), true)?;
     link.until(|link| Ok((!link.tls.is_handshaking()).then_some(())))?;
@@ -256,23 +222,12 @@ pub fn server_with_udp_client_receive_buffer(
     let gateway = tunnel
         .gateway
         .ok_or_else(|| invalid("missing tunnel gateway"))?;
-    let socket_options = if link.carrier.datagrams() {
-        receive_buffer.map_or_else(String::new, |bytes| format!(",rcvbuf {bytes}"))
-    } else {
-        String::from(",socket-flags TCP_NODELAY")
-    };
     link.send_message(format!(
-        "PUSH_REPLY,topology subnet,route-gateway {gateway},ifconfig {} {},peer-id {},cipher {CIPHER},key-derivation tls-ekm,ping 10,ping-restart 60,tun-mtu {}{socket_options}",
+        "PUSH_REPLY,topology subnet,route-gateway {gateway},ifconfig {} {},peer-id {},cipher {CIPHER},key-derivation tls-ekm,ping 10,ping-restart 60,tun-mtu {},socket-flags TCP_NODELAY",
         tunnel.address, tunnel.netmask, tunnel.peer_id, tunnel.mtu
     ).as_bytes())?;
     let data = Data::new(&link.tls, true, tunnel.peer_id)?;
     Ok(Session::new(link, data, tunnel))
-}
-
-struct Pending {
-    frame: Vec<u8>,
-    sent: Instant,
-    retries: u8,
 }
 
 struct Link {
@@ -282,10 +237,8 @@ struct Link {
     deadline: Instant,
     local: SessionId,
     remote: Option<SessionId>,
-    reset_acknowledged: bool,
     tx: u32,
     rx: u32,
-    pending: BTreeMap<u32, Pending>,
     reordered: BTreeMap<u32, Vec<u8>>,
     plaintext: Zeroizing<Vec<u8>>,
 }
@@ -295,18 +248,15 @@ impl Link {
         let mut local = [0; 8];
         getrandom::getrandom(&mut local)
             .map_err(|_| io::Error::other("OpenVPN random session ID"))?;
-        let reset_acknowledged = !server || !carrier.datagrams();
         Ok(Self {
             carrier,
             tls,
             server,
             local,
             remote: None,
-            reset_acknowledged,
             deadline: Instant::now() + HELLO_TIMEOUT,
             tx: 0,
             rx: 0,
-            pending: BTreeMap::new(),
             reordered: BTreeMap::new(),
             plaintext: Zeroizing::new(Vec::new()),
         })
@@ -328,9 +278,6 @@ impl Link {
         ack: Option<(u32, SessionId)>,
         payload: &[u8],
     ) -> io::Result<()> {
-        if self.pending.len() >= CONTROL_WINDOW as usize {
-            return Err(invalid("control send window full"));
-        }
         let id = self.tx;
         self.tx = self
             .tx
@@ -338,37 +285,10 @@ impl Link {
             .ok_or_else(|| invalid("control packet ID exhausted"))?;
         let frame = control(opcode, self.local, ack, Some(id), payload);
         self.carrier.send(&frame)?;
-        if self.carrier.datagrams() {
-            self.pending.insert(
-                id,
-                Pending {
-                    frame,
-                    sent: Instant::now(),
-                    retries: 0,
-                },
-            );
-        }
-        Ok(())
-    }
-
-    fn retransmit(&mut self) -> io::Result<()> {
-        for queued in self.pending.values_mut() {
-            let interval = Duration::from_millis(500) * 2u32.pow(u32::from(queued.retries.min(3)));
-            if queued.sent.elapsed() < interval {
-                continue;
-            }
-            if queued.retries == 8 {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            self.carrier.send(&queued.frame)?;
-            queued.sent = Instant::now();
-            queued.retries += 1;
-        }
         Ok(())
     }
 
     fn advance(&mut self) -> io::Result<Option<Vec<u8>>> {
-        self.retransmit()?;
         let Some(frame) = self.carrier.receive()? else {
             return Ok(None);
         };
@@ -408,24 +328,9 @@ impl Link {
         } else {
             return Ok(());
         }
-        if record.remote.is_some() {
-            for ack in record.acknowledgements.chunks_exact(4) {
-                let id = u32::from_be_bytes(ack.try_into().unwrap());
-                self.pending.remove(&id);
-                if id == 0 && !self.reset_acknowledged {
-                    self.reset_acknowledged = true;
-                    self.carrier.confirm_reset();
-                }
-            }
-        }
         let Some(sequence) = record.sequence else {
             return Ok(());
         };
-        // Require receipt of the random server session ID before sending a
-        // certificate flight on an unauthenticated UDP carrier.
-        if record.opcode == CONTROL && !self.reset_acknowledged {
-            return Ok(());
-        }
         if sequence >= self.rx.saturating_add(CONTROL_WINDOW)
             || (record.opcode != CONTROL && (record.opcode != reset || sequence != 0))
             || (record.opcode == CONTROL && (sequence == 0 || record.payload.len() > 2048))
@@ -508,9 +413,7 @@ impl Link {
         getrandom::getrandom(&mut block[5..])
             .map_err(|_| io::Error::other("OpenVPN key material"))?;
         let family = if self.carrier.ipv6() { 6 } else { 4 };
-        let proto = if self.carrier.datagrams() {
-            format!("UDPv{family}")
-        } else if self.server {
+        let proto = if self.server {
             format!("TCPv{family}_SERVER")
         } else {
             format!("TCPv{family}_CLIENT")
