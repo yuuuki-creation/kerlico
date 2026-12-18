@@ -13,4 +13,10 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 
 enable_testing()
 
+include(cmake/BuildBoringSSL.cmake)
+kerlico_build_boringssl()
+
+add_subdirectory(third_party/blake3)
+
 add_subdirectory(src)
+add_subdirectory(src/protocols/ss2022)
