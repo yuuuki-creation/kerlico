@@ -245,13 +245,37 @@ outbound>>>landing>>>endpoint>>>名字>>>traffic>>>uplink / downlink   （每端
 
 ## 4. 服务端组件细节
 
+### 4.0 节点粒度：一个节点 = 协议 × TCP/UDP × IPv4/IPv6 的一个组合
+
+入站节点是最小的部署单元。一个节点只承载**一种**确定组合：
+
+- **一种协议**（vless / socks5 / ss2022 / …）
+- **一种传输**（TCP 或 UDP）——TCP 协议与 UDP 协议分开建节点
+- **一个地址族**（只听 IPv4 或只听 IPv6，v6 监听设 `IPV6_V6ONLY`）
+
+要两族都收、或同协议的 TCP/UDP 都收，就建多个节点。各节点独立端口、独立凭据、独立规则与默认出口；凭据不跨节点复用。下面所有"节点"均指这种单一组合节点。
+
+出站不受此约束：五种出口对每个节点每条流单独选择，`Exit` 的 v4/v6 是**拨号地址族**，与入站监听的族无关。一个 v4 节点的流完全可以从 v6 出口出去，反之亦然。
+
+```mermaid
+flowchart LR
+    subgraph IN["同一服务端进程"]
+        direction TB
+        A["节点: vless-tcp-v4<br/>listen 0.0.0.0:443"]
+        B["节点: vless-tcp-v6<br/>listen [::]:443"]
+        C["节点: hy2-udp-v4<br/>listen 0.0.0.0:8443"]
+        D["节点: socks-tcp-v4<br/>listen 0.0.0.0:1080"]
+    end
+    A & B & C & D --> OUT["统一出站模块<br/>按各节点自己的规则/默认<br/>任意分配 NativeV4/V6、WARP、Landing"]
+```
+
 ### 4.1 模块图
 
 ```mermaid
 flowchart LR
     subgraph CORE["服务端核心"]
         SRV["Server"]
-        SRV --> ND["Node{tag, inbound, rules,<br/>outbound, sniff, landing_policy,<br/>landing_access}"]
+        SRV --> ND["Node{tag, protocol, transport,<br/>listen_family, inbound, rules,<br/>outbound, sniff, landing_policy,<br/>landing_access}"]
         SRV --> OB["Outbound"]
         SRV --> ST["Stats"]
         SRV --> DM["dns::Config"]
@@ -269,6 +293,7 @@ flowchart LR
 
 ### 4.2 节点与规则
 
+- 一个节点只承载一种"协议 × TCP/UDP × v4/v6"组合（见 4.0）。同协议要覆盖更多组合就多建节点，各带独立端口与凭据。
 - 规则只属于节点，按序匹配；`geosite:`、`geoip:`、`domain:`、`full:`、`keyword:`、`regexp:`、`geoip:!`、`ext:` 与 Xray 写法一致。
 - 匹配目标是主机名/IP，不匹配 URL 路径、端口、来源。
 - 未命中→节点默认 `OutboundChoice`；内置私网规则在用户规则之后。
