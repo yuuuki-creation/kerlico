@@ -3,7 +3,7 @@ add_library(kerlico-server STATIC
   server.cpp
   dns.cpp
 )
-target_link_libraries(kerlico-server PUBLIC kerlico-core kerlico-outbound kerlico-inbound
+target_link_libraries(kerlico-server PUBLIC kerlico-outbound kerlico-inbound
   PRIVATE kerlico-ss2022 kerlico-anytls kerlico-mieru kerlico-hy2 kerlico-vless)
 target_include_directories(kerlico-server PUBLIC ${CMAKE_SOURCE_DIR}/third_party)
 
