@@ -1,7 +1,7 @@
 add_library(kerlico-outbound STATIC
   outbound.cpp
 )
-target_link_libraries(kerlico-outbound PUBLIC kerlico-core)
+target_link_libraries(kerlico-outbound PUBLIC kerlico-core kerlico-dns)
 
 foreach(test stats landing_failover default_exit)
   add_executable(outbound_${test} tests/${test}.cpp)

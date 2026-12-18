@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -27,6 +28,10 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             const json& item = it.value();
             if (!it.key().empty() && endpoint_names.insert(it.key()).second == false) {
                 error = "duplicate landing name " + it.key();
+                return std::nullopt;
+            }
+            if (!item.is_object()) {
+                error = "bad landing " + it.key();
                 return std::nullopt;
             }
             LandingEndpointConfig endpoint;
@@ -61,7 +66,8 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             }
             LandingPolicyConfig policy;
             policy.name = it.key();
-            if (!it.value().contains("targets") || !it.value()["targets"].is_array()) {
+            if (!it.value().is_object() || !it.value().contains("targets") ||
+                !it.value()["targets"].is_array()) {
                 error = "policy " + policy.name + " needs targets";
                 return std::nullopt;
             }
@@ -88,6 +94,32 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             return std::nullopt;
         }
         config.default_landing_policy = name.get<std::string>();
+    }
+
+    auto validate_dns_landings = [&](const DnsConfig& dns_cfg) -> bool {
+        for (const auto& srv : dns_cfg.servers) {
+            if (srv.outbound == "landing") {
+                if (!config.default_landing_policy.has_value()) {
+                    error = "dns server uses bare landing without defaultLandingPolicy";
+                    return false;
+                }
+            } else if (srv.outbound.rfind("landing:", 0) == 0) {
+                std::string name = srv.outbound.substr(8);
+                if (policy_names.count(name) == 0 && endpoint_names.count(name) == 0) {
+                    error = "dns server names unknown landing " + name;
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    // Optional top-level standalone DNS configuration.
+    if (root.contains("dns")) {
+        auto parsed_dns = DnsConfig::parse(root["dns"].dump(), error);
+        if (!parsed_dns.has_value()) return std::nullopt;
+        if (!validate_dns_landings(*parsed_dns)) return std::nullopt;
+        config.dns = std::move(*parsed_dns);
     }
 
     // Nodes.
@@ -120,6 +152,21 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             return std::nullopt;
         }
 
+        if (item.contains("sniff")) {
+            if (!item["sniff"].is_boolean()) {
+                error = "node " + node.tag + " has non-boolean sniff";
+                return std::nullopt;
+            }
+            node.sniff = item["sniff"].get<bool>();
+        }
+
+        if (item.contains("dns")) {
+            auto node_dns = DnsConfig::parse(item["dns"].dump(), error);
+            if (!node_dns.has_value()) return std::nullopt;
+            if (!validate_dns_landings(*node_dns)) return std::nullopt;
+            node.dns = std::move(*node_dns);
+        }
+
         if (item.contains("landingPolicy")) {
             const auto& policy = item["landingPolicy"];
             if (!policy.is_string() || policy_names.count(policy.get<std::string>()) == 0) {
@@ -147,8 +194,45 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 }
                 allowed.push_back(value);
             }
-            // An explicitly empty list forbids every landing.
             node.landing_access = std::move(allowed);
+        }
+
+        auto check_node_landing = [&](const std::string& name) -> bool {
+            if (policy_names.count(name) == 0 && endpoint_names.count(name) == 0) {
+                error = "node " + node.tag + " names unknown landing " + name;
+                return false;
+            }
+            if (node.landing_access.has_value() &&
+                std::find(node.landing_access->begin(), node.landing_access->end(), name) ==
+                    node.landing_access->end()) {
+                error =
+                    "node " + node.tag + " names landing " + name + " outside its landingAccess";
+                return false;
+            }
+            return true;
+        };
+
+        // Validate node default outbound (`default`, `native-*`, `warp-*`,
+        // `landing`, or `landing:<name>`).
+        if (node.outbound.rfind("landing:", 0) == 0) {
+            std::string name = node.outbound.substr(8);
+            if (!check_node_landing(name)) return std::nullopt;
+            node.outbound_choice = OutboundChoice::Landing;
+            node.landing_policy = name;
+        } else if (node.outbound == "landing") {
+            node.outbound_choice = OutboundChoice::Landing;
+            std::string resolved =
+                node.landing_policy.value_or(config.default_landing_policy.value_or(""));
+            if (resolved.empty()) {
+                error = "node " + node.tag + " uses bare landing without a policy";
+                return std::nullopt;
+            }
+            if (!check_node_landing(resolved)) return std::nullopt;
+        } else if (auto choice = parse_outbound(node.outbound)) {
+            node.outbound_choice = *choice;
+        } else {
+            error = "bad outbound " + node.outbound + " on node " + node.tag;
+            return std::nullopt;
         }
 
         if (item.contains("rules")) {
@@ -173,29 +257,18 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 push("domain", "");
                 push("geosite", "geosite:");
                 push("geoip", "geoip:");
+                push("ip", "ip:");
                 std::string outbound = rule["outbound"].get<std::string>();
                 if (outbound.rfind("landing:", 0) == 0) {
                     parsed.choice = OutboundChoice::Landing;
                     std::string name = outbound.substr(8);
-                    if (policy_names.count(name) == 0 && endpoint_names.count(name) == 0) {
-                        error = "node " + node.tag + " rule names unknown landing " + name;
-                        return std::nullopt;
-                    }
-                    if (node.landing_access.has_value() &&
-                        std::find(node.landing_access->begin(), node.landing_access->end(),
-                                  name) == node.landing_access->end()) {
-                        error = "node " + node.tag + " rule names landing " + name +
-                                " outside its landingAccess";
-                        return std::nullopt;
-                    }
+                    if (!check_node_landing(name)) return std::nullopt;
                     parsed.landing_name = name;
                 } else if (outbound == "landing") {
-                    // Bare landing: resolved through the node policy, then the
-                    // global default; access still has to cover the resolution.
                     parsed.choice = OutboundChoice::Landing;
+                    std::string resolved =
+                        node.landing_policy.value_or(config.default_landing_policy.value_or(""));
                     if (node.landing_access.has_value()) {
-                        std::string resolved = node.landing_policy.value_or(
-                            config.default_landing_policy.value_or(""));
                         if (resolved.empty() ||
                             std::find(node.landing_access->begin(), node.landing_access->end(),
                                       resolved) == node.landing_access->end()) {

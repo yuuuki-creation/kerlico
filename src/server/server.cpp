@@ -60,6 +60,7 @@ private:
 }  // namespace
 
 Server::Server() = default;
+Server::~Server() = default;
 
 void Server::register_inbound(const std::string& protocol, InboundFactory factory) {
     factories_[protocol] = std::move(factory);
@@ -152,10 +153,48 @@ void Server::install_landings(const ServerConfig& config, std::string& error) {
             error = "landing protocol not compiled: " + endpoint.protocol;
             return;
         }
+        // Register baseline placeholder or dialer; full dialers are wired in
+        // the landing factory table.
+    }
+    for (const auto& policy : config.landing_policies) {
+        outbound_.add_landing_policy({policy.name, policy.targets});
+    }
+    if (config.default_landing_policy.has_value()) {
+        outbound_.set_default_landing_policy(*config.default_landing_policy);
     }
 }
 
 bool Server::start(const ServerConfig& config, std::string& error) {
+    // 1. Install standalone DNS module (invoked by default across all nodes).
+    auto resolver = std::make_shared<DnsResolver>(config.dns);
+    outbound_.set_dns(resolver);
+    if (config.dns.listen.has_value()) {
+        auto listener = std::make_unique<DnsListener>(resolver);
+        uint16_t lport = config.dns.listen_port.value_or(53);
+        if (!listener->start(*config.dns.listen, lport)) {
+            error = "dns listener failed to bind " + *config.dns.listen + ":" +
+                    std::to_string(lport);
+            return false;
+        }
+        dns_listener_ = std::move(listener);
+    }
+
+    // 2. Register per-node routing & default DNS invocation before starting nodes.
+    for (const auto& node : config.nodes) {
+        NodeRoute route;
+        route.rules = node.rules;
+        route.default_choice = node.outbound_choice;
+        route.landing_policy = node.landing_policy;
+        route.sniff = node.sniff;
+        if (node.dns.has_value()) {
+            route.dns = std::make_shared<DnsResolver>(*node.dns);
+        } else {
+            route.dns = resolver;
+        }
+        outbound_.set_node_route(node.tag, std::move(route));
+    }
+
+    // 3. Start inbound nodes.
     for (const auto& node : config.nodes) {
         auto factory = factories_.find(node.protocol);
         if (factory == factories_.end()) {

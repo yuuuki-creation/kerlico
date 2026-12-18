@@ -1,9 +1,10 @@
 #pragma once
 
-/// Server JSON configuration: nodes, landings, policies. See docs/project.md
-/// §3 for the multi-landing model and §4.0 for node granularity.
+/// Server JSON configuration: DNS, nodes, landings, policies. See
+/// docs/project.md §3 for the multi-landing model and §4.0 for node granularity.
 
 #include "../core/domain.hpp"
+#include "../dns/dns.hpp"
 #include "../outbound/outbound.hpp"
 
 #include <optional>
@@ -17,9 +18,12 @@ struct NodeConfig {
     std::string protocol;
     std::string listen;      // "0.0.0.0" or "::"
     uint16_t port{};
-    std::string outbound;    // textual OutboundChoice
+    std::string outbound;    // textual OutboundChoice or "landing:<name>"
+    OutboundChoice outbound_choice{OutboundChoice::Default};
     std::optional<std::string> landing_policy;
     std::optional<std::vector<std::string>> landing_access;
+    bool sniff{false};
+    std::optional<DnsConfig> dns;  // optional per-node DNS override; defaults to server DNS
     std::vector<Rule> rules;
     // Settings and accounts are protocol-specific; kept as JSON text.
     std::string settings_json;
@@ -40,6 +44,7 @@ struct LandingPolicyConfig {
 };
 
 struct ServerConfig {
+    DnsConfig dns;  // standalone DNS config; default-initialized so nodes always invoke DNS
     std::vector<NodeConfig> nodes;
     std::vector<LandingEndpointConfig> landing_endpoints;
     std::vector<LandingPolicyConfig> landing_policies;

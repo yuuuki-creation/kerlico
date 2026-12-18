@@ -311,11 +311,13 @@ flowchart TB
     SEL & KEEP --> DP["出站按 Exit 拨号<br/>Native: 共享本地socket<br/>Landing: 共享关联"]
 ```
 
-### 4.4 DNS 模块
+### 4.4 独立 DNS 模块（`src/dns`）
 
-- `queryStrategy`：UseIP/UseIPv4/UseIPv6；`hosts` 精确匹配优先。
-- 上游带各自 `OutboundChoice`（可为 `landing`）；可监听 UDP+TCP 53 端口对外服务；FakeDNS 打开时 A/AAAA 从假地址池回答。
-- 落地不解析：规则/节点选 `Landing` 时不再发起 DNS 查询（目标主机名原样交给远端，WireGuard 落地除外——它用服务端 DNS 解析为 IP）。
+- DNS 为独立模块 `libkerlico-dns`（`src/dns`），每个入站节点通过 `Outbound` 默认调用它（节点亦可单独覆盖 `dns` 配置）。
+- `queryStrategy`：`UseIP` / `UseIPv4` / `UseIPv6`；`hosts` 精确匹配优先，命中后不再查上游。
+- RFC 1035 线格式引擎（EDNS0、CNAME 链追踪、压缩指针回跳校验、UDP `TC=1` 自动 TCP 回退、TTL 缓存）。
+- 上游带各自 `OutboundChoice`（含 `landing` / `landing:<name>` 顺序 failover）；支持监听 UDP+TCP 对外提供 DNS 服务；FakeDNS 打开时 A/AAAA 从假地址池（`198.18.0.0/15` / `fc00::/18`）确定性分配，并在节点规则匹配前自动还原。
+- 落地不解析：规则/节点选 `Landing` 时不再发起本地 DNS 查询（目标主机名原样交给远端，WireGuard 落地除外——它用服务端 DNS 解析为 IP）；同一条流的选路和拨号复用一次 DNS 查询结果。
 
 ### 4.5 管理 API（gRPC over HTTP/2）
 
@@ -326,16 +328,17 @@ flowchart TB
 ```mermaid
 flowchart TB
     subgraph TREE["CMake 工程"]
-        ROOT["CMakeLists.txt (root)"] --> LIBCORE["libkerlico-core<br/>领域类型: Destination/Exit/Handoff/<br/>InboundStream/Stats"]
-        ROOT --> LIBOUT["libkerlico-outbound<br/>唯一拨号: 原生/多落地 failover/<br/>复制循环/默认族选择"]
-        ROOT --> LIBSERVER["libkerlico-server<br/>JSON 配置校验/节点工厂/DNS"]
+        ROOT["CMakeLists.txt (root)"] --> LIBCORE["libkerlico-core<br/>领域类型: Destination/Exit/OutboundChoice"]
+        ROOT --> LIBDNS["libkerlico-dns<br/>独立 DNS 模块: hosts/RFC1035 上游/<br/>TTL 缓存/FakeDNS/UDP+TCP 监听"]
+        ROOT --> LIBOUT["libkerlico-outbound<br/>唯一拨号: 原生/多落地 failover/<br/>节点默认调用 DNS/复制循环"]
+        ROOT --> LIBSERVER["libkerlico-server<br/>JSON 配置校验/节点工厂/路由装载"]
         ROOT --> LIBINBOUND["libkerlico-inbound<br/>SOCKS5 入站(CONNECT/UDP)"]
-        ROOT --> LIBPROTO["src/protocols/<proto><br/>每协议密码/协议层 + 入站"]
+        ROOT --> LIBPROTO["src/protocols/<proto><br/>每协议密码/协议层 + 入站/落地"]
         ROOT --> BINSERVER["kerlico-server（唯一可执行程序）"]
         ROOT --> BSSL["third_party/boringssl<br/>(CMake 内联构建)"]
         ROOT --> LSQUIC["third_party/lsquic<br/>(QUIC/HTTP3, hy2)"]
     end
-    LIBCORE --> LIBOUT --> LIBSERVER
+    LIBCORE --> LIBDNS --> LIBOUT --> LIBSERVER
     LIBINBOUND --> LIBSERVER
     LIBPROTO --> LIBSERVER
     BSSL --> LIBPROTO

@@ -118,6 +118,43 @@ bool socks_connect_relay(uint16_t socks_port, uint16_t target, const char* paylo
     return std::memcmp(echoed, payload, length) == 0;
 }
 
+bool socks_connect_domain_relay(uint16_t socks_port, const std::string& domain, uint16_t target,
+                                const char* payload) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(socks_port);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) return false;
+
+    uint8_t hello[] = {5, 1, 0};
+    if (::send(fd, hello, 3, 0) != 3) return false;
+    uint8_t method[2];
+    if (::recv(fd, method, 2, 0) != 2 || method[1] != 0) return false;
+
+    std::vector<uint8_t> request{5, 1, 0, 3, static_cast<uint8_t>(domain.size())};
+    request.insert(request.end(), domain.begin(), domain.end());
+    request.push_back(static_cast<uint8_t>(target >> 8));
+    request.push_back(static_cast<uint8_t>(target));
+    if (::send(fd, request.data(), request.size(), 0) != static_cast<ssize_t>(request.size())) {
+        return false;
+    }
+    uint8_t reply[10];
+    if (::recv(fd, reply, 10, 0) != 10 || reply[1] != 0) return false;
+
+    size_t length = std::strlen(payload);
+    if (::send(fd, payload, length, 0) != static_cast<ssize_t>(length)) return false;
+    uint8_t echoed[64];
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = ::recv(fd, echoed + done, length - done, 0);
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    return std::memcmp(echoed, payload, length) == 0;
+}
+
 }  // namespace
 
 int main() {
@@ -125,8 +162,13 @@ int main() {
     uint16_t plain_port = free_port();
     uint16_t auth_port = free_port();
 
-    // Two nodes on one server: noauth and password. Landing names validated.
+    // Two nodes on one server: noauth and password, calling standalone DNS by default.
     std::string config_text = R"({
+      "dns": {
+        "hosts": {
+          "echo.kerlico.internal": "127.0.0.1"
+        }
+      },
       "landings": {
         "upstream": { "protocol": "socks", "address": "203.0.113.10", "port": 1080 }
       },
@@ -152,8 +194,10 @@ int main() {
     assert(server.run(config_text, error));
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    // Both nodes relay independently.
+    // Both nodes relay independently, and domain requests invoke standalone DNS by default.
     assert(socks_connect_relay(plain_port, echo_port, "via plain"));
+    assert(socks_connect_domain_relay(plain_port, "echo.kerlico.internal", echo_port,
+                                      "via standalone dns"));
     assert(socks_connect_relay(auth_port, echo_port, "via auth", "alice", "secret"));
 
     // A config naming an uncompiled protocol is rejected without starting.
