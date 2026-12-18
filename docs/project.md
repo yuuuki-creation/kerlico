@@ -1,0 +1,365 @@
+# Kerlico 项目总体设计
+
+本文是整个项目的唯一总体设计文档：说明项目做什么、支持哪些协议组合、各部分架构与关键细节。所有架构图用 mermaid 表示。实现语言为 C++20。
+
+> 分支约定：既有 Rust 实现已整体归档在分支 `archive/rust`（及更早的 `archive/unsupported-combinations`），`old` 分支永不参考。主分支从零开始 C++ 重写，以本文档为准。
+
+## 1. 项目做什么
+
+Kerlico 是一个多协议代理平台，分客户端与服务端两个可执行程序：
+
+- **客户端**：在本机打开 SOCKS5/HTTP 入口，把流量按配置经所选协议隧道发往远端；WireGuard/OpenVPN 走数据包隧道，其余协议走代理上游。
+- **服务端**：一个进程同时运行多个入站节点（相同或不同协议、不同端口与凭据），每个节点可以配置自己的分流规则与默认出口；统一出站模块负责拨号；支持多落地（多上游出口节点）与故障自动转移（不做负载均衡）；带 gRPC 管理 API（用户增删、流量统计）。
+
+### 1.1 支持的协议组合（服务端入站 / 客户端 / 落地）
+
+| # | 组合 | 说明 |
+|---|------|------|
+| 1 | ss2022 | Shadowsocks 2022 |
+| 2 | socks5 | 带密码与不带密码两种认证 |
+| 3 | vless + tcp + XTLS-Vision + REALITY | tcp/raw 载体 |
+| 4 | vless + xhttp + REALITY | XHTTP（H2）载体 |
+| 5 | AnyTLS + TLS | |
+| 6 | AnyTLS + ShadowTLS v1/v2/v3 | |
+| 7 | mieru | 与官方 mita/mihomo 互通 |
+| 8 | hy2 | Hysteria 2 |
+| 9 | wg | WireGuard |
+| 10 | openvpn + tcp | 仅 TCP 外层载体 |
+
+其它组合一律不支持（历史实现归档于 `archive/unsupported-combinations`）。
+
+落地（服务端把整条流交给远端代理）支持：VLESS、AnyTLS、SOCKS5、SS2022、mieru、Hy2、WireGuard。OpenVPN 无落地能力。
+
+## 2. 总体架构
+
+### 2.1 进程与模块划分
+
+```mermaid
+flowchart TB
+    subgraph CLIENT["kerlico-client 进程"]
+        CLFE["本机前端<br/>SOCKS5 + HTTP 入口"]
+        CLREG["客户端协议注册表"]
+        CLWG["WireGuard / OpenVPN<br/>数据包隧道"]
+        CLUP["代理上游<br/>vless/anytls/hy2/ss2022/mieru/socks"]
+    end
+    subgraph SERVER["kerlico-server 进程"]
+        subgraph NODES["入站节点（可多个，同/异协议）"]
+            N1["节点A vless:443<br/>rules/outbound"]
+            N2["节点B socks5:1080<br/>rules/outbound"]
+            N3["节点C hy2:8443<br/>rules/outbound"]
+        end
+        SCHED["调度线程<br/>轮询各节点就绪流"]
+        OUT["统一出站模块<br/>crates/outbound 等价物"]
+        DNS["DNS 模块<br/>hosts/上游/监听"]
+        FAKE["FakeDNS / 嗅探"]
+        STATS["Stats 计数"]
+        API["gRPC 管理 API<br/>Users/Stats"]
+        subgraph EXITS["五种出口 Exit"]
+            E1["NativeV4/V6"]
+            E2["WarpV4/V6"]
+            E3["Landing → 多落地策略"]
+        end
+        LAND["落地客户端池<br/>vless/anytls/socks/ss2022/mieru/hy2/wg"]
+    end
+    USER["本机应用"] --> CLFE
+    CLFE --> CLREG --> CLUP --> NET1["公网"] --> NODES
+    CLREG --> CLWG --> NET1
+    NODES --> SCHED --> OUT
+    SCHED --> FAKE
+    FAKE --> OUT
+    OUT --> DNS
+    OUT --> E1 & E2
+    E3 --> LAND --> NET1
+    OUT --> STATS
+    API --> STATS
+```
+
+要点：
+
+1. **入站不拨号**：协议入站完成认证后交出 `Handoff`（节点、用户、目标、字节流），拨号只在出站模块。
+2. **一个进程多个节点**：每个节点独立监听、独立凭据、独立规则与默认出口。
+3. **落地是出站模块的出口之一**：`Landing` 出口后面是多落地策略与多个命名落地端点。
+
+### 2.2 一条流的完整生命周期（服务端）
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant I as 入站节点
+    participant S as 调度线程
+    participant R as 路由(FakeDNS/嗅探/规则)
+    participant O as 出站模块
+    participant L as 落地策略
+    participant T as 目标
+
+    C->>I: 协议握手 + 请求目标
+    I->>I: 认证、解析目标
+    I->>S: Handoff(节点,用户,目标,流)
+    S->>R: 取就绪流
+    R->>R: FakeDNS还原(可选) / 嗅探主机名
+    R->>R: 依序匹配节点规则(domain/full/keyword/regexp/geosite/geoip)
+    R->>R: 未命中→节点默认出口; 内置私网规则
+    R-->>O: Exit + DialTarget
+    alt Exit = Native/Warp
+        O->>T: 直接拨号(一次,失败即终止)
+    else Exit = Landing
+        O->>L: 按策略解析出的有序端点列表
+        L->>L: 端点1失败→端点2…(仅提交用户数据前)
+        L-->>O: 已建立的远端流
+    end
+    O->>T: 双向复制,计数
+    T-->>C: 回程经同一节点写回
+```
+
+### 2.3 五种出口与默认选择
+
+| 节点选择 | 目标 | 本机原生 | 出口 |
+|---|---|---|---|
+| Manual(任一) | 任意 | 任意 | 指定出口 |
+| Default | 有 IPv4 | 有 v4 | NativeV4 |
+| Default | 有 IPv4 | 无 v4 | WarpV4 |
+| Default | 只有 IPv6 | 有 v6 | NativeV6 |
+| Default | 只有 IPv6 | 无 v6 | WarpV6 |
+
+选定出口后**只拨一次**，失败即结束该流；不做出口间自动兜底。`Landing` 只在规则或节点明确指定时使用。
+
+```mermaid
+flowchart LR
+    F["Handoff"] --> P1{"目标为 IP 字面量?"}
+    P1 -- 否/UDP会话 --> SN{"嗅探主机名?"}
+    SN -- 是 --> RU["rule_host"]
+    P1 -- 是 --> NR["无规则主机名"]
+    SN -- 否 --> NR
+    RU & NR --> M{"节点规则按序匹配"}
+    M -- 命中 --> CH["规则 OutboundChoice"]
+    M -- 未命中 --> FB["节点默认 OutboundChoice"]
+    CH & FB --> PV{"私网/本机地址?"}
+    PV -- 是 --> NAT["Native 同族"]
+    PV -- 否 --> FIN["Exit"]
+    FIN --> D{Exit?}
+    D -- NativeV4/V6 --> DN["原生拨号"]
+    D -- WarpV4/V6 --> DW["WARP 隧道"]
+    D -- Landing --> DL["落地策略→命名端点→failover"]
+```
+
+## 3. 多落地扩展模式（核心新特性）
+
+### 3.1 配置模型
+
+```json
+{
+  "landings": {
+    "hk-socks-a": { "protocol": "socks", "address": "203.0.113.10", "port": 1080, "settings": { "user": "u", "pass": "p" } },
+    "hk-socks-b": { "protocol": "socks", "address": "203.0.113.11", "port": 1080, "settings": { } },
+    "us-vless":   { "protocol": "vless", "address": "198.51.100.5", "port": 443, "settings": { "id": "...", "security": "reality", "flow": "xtls-rprx-vision", "serverName": "www.example.com", "publicKey": "...", "shortId": "12ab" } }
+  },
+  "landingPolicies": {
+    "pool-a": { "targets": ["hk-socks-a", "hk-socks-b", "us-vless"] }
+  },
+  "defaultLandingPolicy": "pool-a"
+}
+```
+
+节点级权限与默认：
+
+```json
+{
+  "tag": "node1",
+  "protocol": "socks",
+  "listen": "0.0.0.0",
+  "port": 1080,
+  "outbound": "default",
+  "landingPolicy": "pool-a",
+  "landingAccess": ["pool-a", "hk-socks-b"],
+  "rules": [
+    { "geosite": ["netflix"], "outbound": "landing:pool-a" },
+    { "domain": ["example.com"], "outbound": "landing:hk-socks-b" }
+  ]
+}
+```
+
+规则 `outbound` 取值扩展：
+
+- `default` / `native-v4` / `native-v6` / `warp-v4` / `warp-v6`：同现有。
+- `landing`：走节点 `landingPolicy`，未配置则全局 `defaultLandingPolicy`，都没有则失败。
+- `landing:<name>`：按名字引用 landing policy 或单个落地端点；名字全局唯一（policy 与 endpoint 不允许重名）。
+
+### 3.2 解析与权限体系
+
+```mermaid
+flowchart TB
+    CFG["配置解析"] --> EP["landings: 命名端点注册表<br/>校验: 名字唯一、协议已编译、port≠0"]
+    CFG --> POL["landingPolicies: 命名策略<br/>校验: targets 非空且都存在、与端点名不重名"]
+    CFG --> DEF["defaultLandingPolicy: 全局默认<br/>校验: 必须指向已存在的 policy"]
+    CFG --> NODE["每节点: landingPolicy / landingAccess"]
+    NODE --> CHK1{"节点 landingPolicy<br/>存在?"}
+    CHK1 -- 否且全局默认有 --> OK1["用全局默认"]
+    CHK1 -- 否且无默认 --> BARE["节点裸 landing 失败"]
+    NODE --> CHK2{"landingAccess 指定?"}
+    CHK2 -- 未指定 --> ALL["允许全部 policy 与 endpoint"]
+    CHK2 -- 指定 --> STRICT["只允许列表中的名字;<br>空列表=禁止一切 landing"]
+    CHK2 -- 非法名字 --> REJECT["启动失败(不静默回退)"]
+    EP & POL --> REG["出站模块内的注册表<br/>(端点→拨号函数+设置+关联池)"]
+    DEF --> REG
+```
+
+权限边界：
+
+1. **入站节点是认证边界**。用户只属于节点；API 增删用户只影响该节点。
+2. **用户/协议设置不能指定 landing**。只有服务端管理员配置（节点级字段与规则）可以。
+3. **落地凭据不外泄**：不进日志、不进 API、不回错误消息（错误只说 “landing dial failed”）。
+4. **节点只能使用它被授权的 policy/endpoint**；未授权名字在启动时直接拒绝。
+5. **递归保护**：落地客户端的载体拨号禁止再选择任何 `Landing`（沿用 `landing_allowed=false` 的 landing runtime，泛化到多 landing）。
+6. **管理 API 只读流量、增删用户**，不改 landing/规则/DNS。
+
+### 3.3 故障转移（failover，不做负载均衡）
+
+```mermaid
+flowchart TB
+    subgraph POLICY["policy: [e1, e2, e3]（固定顺序）"]
+        T1["TCP 每连接"] --> L1{"land(e1) 成功?"}
+        L1 -- 是 --> C1["report_connect(成功)<br/>绑定 e1, 开始复制"]
+        L1 -- 否 --> L2{"land(e2) 成功?"}
+        L2 -- 是 --> C1
+        L2 -- 否 --> L3{"land(e3) 成功?"}
+        L3 -- 是 --> C1
+        L3 -- 否 --> FAIL["全部失败<br/>report_connect(失败),流结束"]
+        C1 --> MID["复制中失败: 不切换不重放<br/>直接结束流"]
+    end
+```
+
+- **TCP**：`land()` 成功且向入站 `report_connect(成功)` 之后才提交用户数据；此前每个端点按序尝试。一旦开始复制，中途失败不再切换。
+- **UDP（桥接型落地，无共享关联）**：同一 UDP 会话（node/user/源/目标键）首个成功 `land()` 后绑定该端点；绑定后不中途切换。会话空闲 300 秒重置，重新选择时仍按顺序（不记忆坏端点，不做主动健康检查）。
+- **UDP（共享关联型落地：SOCKS5/AnyTLS/Hy2/SS2022/mieru/WireGuard）**：首个数据报提交前按序尝试建立关联；绑定后不中途切换。
+- **始终固定顺序**，无轮询、无权重、无随机。
+- **DNS over landing**：策略名解析为顺序端点，每个端点各试一次 DNS 交换。
+
+### 3.4 统计口径
+
+计数名沿用 Xray 风格：
+
+```text
+user>>>邮箱>>>traffic>>>uplink / downlink
+inbound>>>节点>>>traffic>>>uplink / downlink
+outbound>>>出口名>>>traffic>>>uplink / downlink      （native-v4/native-v6/warp-v4/warp-v6/landing）
+outbound>>>landing>>>endpoint>>>名字>>>traffic>>>uplink / downlink   （每端点名额外细分）
+```
+
+每条流建立时由 `Traffic::bind` 取 6 个原子计数句柄，数据路径上无锁累加。
+
+## 4. 服务端组件细节
+
+### 4.1 模块图
+
+```mermaid
+flowchart LR
+    subgraph CORE["服务端核心"]
+        SRV["Server"]
+        SRV --> ND["Node{tag, inbound, rules,<br/>outbound, sniff, landing_policy,<br/>landing_access}"]
+        SRV --> OB["Outbound"]
+        SRV --> ST["Stats"]
+        SRV --> DM["dns::Config"]
+        SRV --> RT["runtime contexts<br/>(主 / landing)"]
+    end
+    subgraph PROTO["协议入站（每节点一个实例）"]
+        direction TB
+        V["vless"] & A["anytls"] & S["socks"] & M["mieru"] & H["hy2"] & SS["ss2022"] & WG["wireguard"] & OVPN["openvpn"]
+    end
+    ND -.->|"Accept::accept → Handoff"| PROTO
+    PROTO -->|Handoff| SCHED["dispatch 调度"]
+    SCHED --> OB
+    OB --> NATX["原生 TCP/UDP"] & WARPX["WARP 隧道"] & LANDX["多落地注册表"]
+```
+
+### 4.2 节点与规则
+
+- 规则只属于节点，按序匹配；`geosite:`、`geoip:`、`domain:`、`full:`、`keyword:`、`regexp:`、`geoip:!`、`ext:` 与 Xray 写法一致。
+- 匹配目标是主机名/IP，不匹配 URL 路径、端口、来源。
+- 未命中→节点默认 `OutboundChoice`；内置私网规则在用户规则之后。
+- FakeDNS 假地址在规则之前还原；嗅探只补主机名，不改拨号 IP。
+
+### 4.3 UDP 会话与出口粘性
+
+```mermaid
+flowchart TB
+    U["UDP Handoff (node,user,peer,host,port)"] --> K["会话键"]
+    K --> T["udp::Table"]
+    T --> FST{"首次选路?"}
+    FST -- 是 --> SEL["规则/默认选 Exit(+Landing端点)<br/>OnceLock 共享给并发包"]
+    FST -- 否 --> KEEP["沿用该会话第一次的选择<br/>空闲300s后重置"]
+    SEL & KEEP --> DP["出站按 Exit 拨号<br/>Native: 共享本地socket<br/>Landing: 共享关联"]
+```
+
+### 4.4 DNS 模块
+
+- `queryStrategy`：UseIP/UseIPv4/UseIPv6；`hosts` 精确匹配优先。
+- 上游带各自 `OutboundChoice`（可为 `landing`）；可监听 UDP+TCP 53 端口对外服务；FakeDNS 打开时 A/AAAA 从假地址池回答。
+- 落地不解析：规则/节点选 `Landing` 时不再发起 DNS 查询（目标主机名原样交给远端，WireGuard 落地除外——它用服务端 DNS 解析为 IP）。
+
+### 4.5 管理 API（gRPC over HTTP/2）
+
+仅三个方法：`Users/Add`、`Users/Remove`、`Stats/Get`。手写 HTTP/2 + HPACK，不做 TLS；建议只监听 loopback。不能修改 landing/规则/DNS/节点。
+
+## 5. 客户端组件细节
+
+- 本机 SOCKS5（CONNECT + UDP ASSOCIATE，仅无认证）与 HTTP（普通 + CONNECT）入口，各协议上游在入口后面。
+- WireGuard：数据包平面 + 可选 TUN 入口；OpenVPN：TCP 载体 + TUN。
+- 代理协议上游实现 `Upstream`（open_stream / associate）；数据包隧道实现 `DataPlane`。
+
+```mermaid
+flowchart LR
+    APP["本机应用"] --> SOCKS5FE["SOCKS5 前端"] & HTTPFE["HTTP 前端"]
+    SOCKS5FE & HTTPFE --> UP["Upstream 抽象"]
+    UP --> VLESSC["vless"] & ANYC["anytls"] & HY2C["hy2"] & SSC["ss2022"] & MIERUC["mieru"] & SOCKSC["socks"]
+    APP --> TUN["TUN 设备"] --> DP["DataPlane"]
+    DP --> WGC["wireguard"] & OVPNC["openvpn"]
+```
+
+## 6. C++ 重写工程结构
+
+```mermaid
+flowchart TB
+    subgraph TREE["CMake 工程"]
+        ROOT["CMakeLists.txt (root)"] --> LIBCORE["libkerlico-core<br/>领域类型: Settings/Destination/Handoff/<br/>InboundStream/Traffic/OpenError"]
+        ROOT --> LIBOUT["libkerlico-outbound<br/>唯一拨号: 原生/WARP/多落地<br/>failover/复制循环/UDP会话表"]
+        ROOT --> LIBPROTO["libkerlico-<proto>-shared/client/server<br/>每协议三件套, 同 Rust 布局"]
+        ROOT --> BINCLIENT["kerlico-client"]
+        ROOT --> BINSERVER["kerlico-server"]
+        ROOT --> LIBTLS["libkerlico-tls (基于 BoringSSL)"]
+        ROOT --> LIBWG["libkerlico-wg (WireGuard 引擎+WARP)"]
+    end
+    LIBCORE --> LIBOUT --> BINSERVER & BINCLIENT
+    LIBPROTO --> BINSERVER & BINCLIENT
+    LIBTLS --> LIBPROTO
+    LIBWG --> BINSERVER
+```
+
+- 模块边界与 Rust 版一致：协议不拨号、出站唯一、落地客户端仅由服务端链接。
+- TLS 栈使用本机 cmake 独立构建的 BoringSSL（仓库内 vendored 源码）。
+- 构建系统 CMake ≥ 3.20，C++20，AppleClang 21 已验证可用。
+
+## 7. 当前重写路线（阶段划分）
+
+```mermaid
+gantt
+    dateFormat YYYY-MM-DD
+    axisFormat %m-%d
+    section 核心骨架
+    CMake 工程 + 领域类型 + 复制循环 :c1, 2026-12-18, 3d
+    section 服务端
+    出站(原生) + 规则路由 + UDP会话 :c2, after c1, 4d
+    SOCKS5 入站(noauth/password, TCP+UDP) :c3, after c2, 3d
+    多落地注册表 + landingPolicies + failover :c4, after c3, 4d
+    DNS 模块 + FakeDNS :c5, after c4, 3d
+    gRPC API :c6, after c5, 2d
+    section 协议移植
+    ss2022 → wg → openvpn → anytls → mieru → hy2 → vless :c7, after c6, 40d
+```
+
+移植顺序按依赖复杂度从低到高：ss2022（加密对称、无 TLS）→ wg（独立引擎）→ openvpn → anytls → mieru → hy2 → vless（REALITY/Vision/XHTTP 最复杂）。
+
+## 8. 环境备忘（本机）
+
+- AppleClang 21.0.0、C++20 可用；无系统 OpenSSL/OpenBrew；`/tmp/kerlico-cmake` 提供 cmake 4.5.1（构建 BoringSSL 已验证通过）。
+- BoringSSL 源码在 `vendor/rama-boring-sys/deps/boringssl`，CMake 直接构建成功（`-DBUILD_TESTING=OFF`）。
+- 验证命令以 CMake 目标为准；两叶子（client/server）依赖图仍须互不包含对方协议实现。

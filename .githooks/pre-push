@@ -1,2 +1,0 @@
-#!/bin/sh
-exec sh "$(git rev-parse --show-toplevel)/.githooks/run-privacy" pre-push "$@"
