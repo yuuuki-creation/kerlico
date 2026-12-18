@@ -20,3 +20,4 @@ add_subdirectory(third_party/blake3)
 
 add_subdirectory(src)
 add_subdirectory(src/protocols/ss2022)
+add_subdirectory(src/protocols/anytls)
