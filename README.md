@@ -1,20 +1,28 @@
 # Kerlico
 
-客户端本机 SOCKS5/HTTP 入口为 `kerlico-client <配置文件>`，按配置运行 [mieru](docs/reference/mieru.md)、[VLESS](docs/reference/vless.md)、[AnyTLS](docs/reference/anytls.md)、[Hysteria 2](docs/reference/hy2.md)、[Shadowsocks 2022](docs/reference/ss2022.md) 或 [SOCKS5](docs/reference/socks.md)。[WireGuard](docs/reference/wireguard.md) 客户端使用数据包 API 或 `kerlico-client --tun <接口名> <配置文件>`。客户端和服务端入站启用对应协议的 feature，服务端落地使用 `landing-<id>`。入口和编译规则见 [编译单元](docs/reference/crates.md)。
+多协议代理平台，C++20 从零实现。总体设计、支持协议范围与架构见 [docs/project.md](docs/project.md)。
 
-## 归档边界
+## 分支
 
-既有代码与文档已全部移到分支 `old`，包括移动前工作区里尚未提交的改动。
+- `main`：C++ 重写进行中。
+- `archive/rust`：完整 Rust 实现的历史归档（2026-12 冻结）。
+- `archive/unsupported-combinations`：裁剪掉的协议组合的更早归档。
+- `old`：永不参考。
 
-分支 `old` 及其全部内容永不参考、永不使用。
+## 当前状态
 
-主分支移除的组合也归档在分支 `archive/unsupported-combinations`，该分支指向裁剪前的提交 `7c26837`。包括 VLESS 的其它网络和安全层、VLESS Encryption、AnyTLS 的 RestLS、JLS 和明文监听，以及 OpenVPN 的 UDP 载体等；当前支持范围以 `docs/reference/` 为准。
+- `src/core`：领域类型（Destination/Exit/OutboundChoice/Settings）。
+- `src/outbound`：统一出站模块——五种出口、节点规则、命名多落地与有序 failover、Xray 风格计数。
+- `src/inbound`：SOCKS5 入站（noauth/password、CONNECT；UDP ASSOCIATE 为占位）。
+- `third_party/boringssl`：TLS/加密栈源码（本机 cmake 构建）。
 
-## 内核布局
+## 构建与测试
 
-代理先读 `AGENTS.md`。编译和协议目录在 `docs/reference/crates.md`。服务端入站和出站在 `docs/reference/server.md`。mieru 在 `docs/reference/mieru.md`。取舍在 `docs/explanation/shape.md`。
-
-```text
-cargo build -p kerlico-client --no-default-features --features wireguard
-cargo build -p kerlico-server --no-default-features --features openvpn
+```bash
+export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH
+cmake -S . -B build
+cmake --build build -j8
+ctest --test-dir build --output-on-failure
 ```
+
+路线图（协议移植顺序 ss2022 → wg → openvpn → anytls → mieru → hy2 → vless）见 `docs/project.md` §7。

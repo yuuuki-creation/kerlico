@@ -14,3 +14,6 @@
 # Rust 构建及本地验证产物不提交。
 target/
 __pycache__/
+
+# C++ 构建产物不提交。
+build/
