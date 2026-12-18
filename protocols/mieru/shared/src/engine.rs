@@ -26,6 +26,19 @@ const INITIAL_WINDOW: u32 = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const LINK_IDLE: Duration = Duration::from_secs(60);
 const DATA_IDLE: Duration = Duration::from_secs(300);
+/// Maximum retransmissions of a closeSessionRequest once all prior segments
+/// are acknowledged.
+const CLOSE_TX_LIMIT: u8 = 5;
+/// How long a closing session waits for acknowledgement progress before it
+/// stops retransmitting the remaining data and sends the close request.
+const CLOSE_STALL: Duration = Duration::from_secs(5);
+/// A remote close with missing segments waits this long for the retransmitted
+/// gaps before the reader is told that the flow was truncated. The peer's own
+/// recovery timers are the reference: with a measured RTT the deadline is
+/// twice its retransmission timeout, clamped to the bounds below.
+const CLOSE_GRACE_MIN: Duration = Duration::from_millis(200);
+const CLOSE_GRACE_MAX: Duration = Duration::from_secs(2);
+const CLOSE_GRACE_DEFAULT: Duration = Duration::from_millis(500);
 /// What one read from a TCP underlay takes at most. The longest payload fits twice, so segments
 /// that arrive together come in with one read.
 const TCP_INPUT: usize = 128 * 1024;
@@ -233,10 +246,42 @@ struct Sess {
     next_send: AtomicU32,
     open_response: AtomicBool,
     closed: AtomicBool,
+    close: Mutex<CloseDrain>,
+    /// The graceful close drain is running. Read without any lock: paths that
+    /// only need to know a session stopped carrying traffic must not queue
+    /// behind the close state's mutex.
+    draining: AtomicBool,
+    truncated: AtomicBool,
     last_tx: Mutex<Instant>,
     last_rx: Mutex<Instant>,
     write_lock: Mutex<()>,
     read_lock: Mutex<()>,
+}
+
+/// One session's close progression. The local graceful close no longer sends
+/// closeSessionRequest behind in-flight data at once: the request goes out
+/// once every prior segment is acknowledged, retransmitting the data until
+/// then, and gives up after CLOSE_STALL without progress. A remote close
+/// whose sequence runs ahead of the received data holds the session open for
+/// a grace period so the gaps can be retransmitted, then records truncation.
+#[derive(Default)]
+struct CloseDrain {
+    /// Set when the local side initiated the graceful close.
+    requested: bool,
+    /// The sequence number of the local closeSessionRequest, once assigned.
+    request_seq: Option<u32>,
+    /// The local close request has been sent on the wire.
+    request_sent: bool,
+    /// Transmissions of the local closeSessionRequest, including the first.
+    request_tx: u8,
+    /// The last moment the peer made acknowledgement progress, for the stall.
+    progress: Option<Instant>,
+    /// Set when the peer's closeSessionRequest has arrived.
+    remote: bool,
+    /// The sequence number the peer's closeSessionRequest carried.
+    remote_seq: Option<u32>,
+    /// The deadline holding the session open for the peer's missing segments.
+    remote_deadline: Option<Instant>,
 }
 
 struct SendWindow {
@@ -317,6 +362,12 @@ fn acknowledge<V>(inflight: &mut BTreeMap<u32, V>, unack: u32, mut done: impl Fn
     count
 }
 
+/// Reports whether a close drain has finished its work and the session can
+/// leave the table: the request was retransmitted out.
+fn drain_finished(close: &CloseDrain) -> bool {
+    close.request_tx >= CLOSE_TX_LIMIT
+}
+
 /// What goes around a segment's payload.
 struct Envelope {
     plain: [u8; 32],
@@ -367,7 +418,7 @@ fn open_association(link: &Arc<Link>) -> io::Result<Assoc> {
         .write_initial(&request)
         .and_then(|_| read_socks_reply(&sess))
     {
-        sess.shutdown(true);
+        sess.abort(true);
         return Err(error);
     }
     Ok(Assoc { sess })
@@ -856,7 +907,11 @@ impl Link {
     fn session_count(&self) -> usize {
         self.live_sessions()
             .into_iter()
-            .filter(|sess| !sess.closed.load(Ordering::Acquire))
+            // A session draining its close no longer carries application
+            // traffic; only its own retransmissions remain.
+            .filter(|sess| {
+                !sess.closed.load(Ordering::Acquire) && !sess.draining.load(Ordering::Acquire)
+            })
             .count()
     }
 
@@ -950,6 +1005,9 @@ impl Sess {
             next_send: AtomicU32::new(0),
             open_response: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            close: Mutex::new(CloseDrain::default()),
+            truncated: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             last_tx: Mutex::new(Instant::now()),
             last_rx: Mutex::new(Instant::now()),
             write_lock: Mutex::new(()),
@@ -980,7 +1038,9 @@ impl Sess {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     drop(pipe);
-                    self.shutdown(true);
+                    // The consumer stopped draining: the pipe overflowed, and
+                    // the close is abortive instead of a graceful drain.
+                    self.abort(true);
                     return false;
                 }
                 pipe.waiting += 1;
@@ -993,7 +1053,9 @@ impl Sess {
         }
         if pipe.bytes.len().saturating_add(bytes.len()) > PIPE_LIMIT {
             drop(pipe);
-            self.shutdown(true);
+            // A receive overflow ends the flow at once: the session is broken,
+            // not finishing, so no drain belongs here.
+            self.abort(true);
             return false;
         }
         pipe.bytes.extend(bytes);
@@ -1043,6 +1105,12 @@ impl Sess {
                 return Ok(n);
             }
             if pipe.closed {
+                // A close that arrived short of its announced sequence left the
+                // flow truncated. Report that instead of a clean end, so no
+                // reader mistakes a cut transfer for a complete one.
+                if self.truncated.load(Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, "truncated"));
+                }
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed"));
             }
             let Some(wait) = wait else {
@@ -1201,6 +1269,21 @@ impl Sess {
         if let Some((kind, payload, fragment, deadline)) = fast {
             self.link.schedule(deadline);
             let _ = self.emit_fragment(kind, unack, &payload, false, fragment);
+        }
+        if removed > 0 {
+            // Acknowledgement progress keeps a closing session's stall clock
+            // running: the close request still waits behind real progress.
+            self.close.lock().expect("close").progress.replace(now);
+            // Draining data advancing here may release the close request.
+            let deadline = self
+                .close
+                .lock()
+                .expect("close")
+                .progress
+                .map(|at| self.link.stamp(at + CLOSE_STALL));
+            if let Some(deadline) = deadline {
+                self.link.schedule(deadline);
+            }
         }
         if removed > 0 || old_window != window {
             self.send_cv.notify_all();
@@ -1479,6 +1562,108 @@ impl Sess {
         }
     }
 
+    /// Handles the peer's closeSessionRequest. A close whose sequence runs
+    /// ahead of the data that arrived means the peer sent it behind segments
+    /// that are still missing here: hold the session open for a grace period
+    /// and acknowledge the current sequence, which asks the peer to fill the
+    /// gap. Segments beyond a gap also count: the close sequence must reach
+    /// every hole before it. A close that matches the received data answers
+    /// at once and closes cleanly.
+    /// A segment the reorder buffer just delivered counts as close progress:
+    /// during a remote close's grace period it either completes the peer's
+    /// sequence — answering and closing at once — or extends the deadline for
+    /// the holes still ahead.
+    fn on_close_progress(&self, received: Instant) {
+        let mut close = self.close.lock().expect("close");
+        if !close.remote || close.remote_deadline.is_none() {
+            return;
+        }
+        let complete = {
+            let reorder = self.reorder.lock().expect("reorder");
+            close.remote_seq.is_some_and(|seq| reorder.next == seq)
+                && reorder.held.is_empty()
+        };
+        if complete {
+            close.remote = false;
+            close.remote_deadline = None;
+            drop(close);
+            let _ = self.send_close(true);
+            let mut pipe = self.pipe.lock().expect("pipe");
+            pipe.closed = true;
+            drop(pipe);
+            self.wake_readers();
+            if !self.close.lock().expect("close").requested {
+                self.finalize_close();
+            }
+            return;
+        }
+        let grace = close
+            .remote_deadline
+            .map(|at| at.saturating_duration_since(received))
+            .filter(|grace| *grace > Duration::ZERO)
+            .unwrap_or(Duration::from_millis(1));
+        close.remote_deadline = Some(received + grace);
+    }
+
+    fn on_remote_close(&self, seq: u32, received: Instant) {
+        if self.closed.load(Ordering::SeqCst) {
+            // A session that already closed answers through its retired entry.
+            return;
+        }
+        let missing = {
+            let reorder = self.reorder.lock().expect("reorder");
+            // Segments held beyond the close sequence mean a hole sits between
+            // the received data and the close; the close sequence only covers
+            // what precedes it.
+            let beyond_gap = reorder
+                .held
+                .keys()
+                .next_back()
+                .is_some_and(|held| seq.wrapping_sub(*held) < (1 << 31));
+            seq != reorder.next || beyond_gap
+        };
+        if !missing {
+            // The peer's data is complete: answer and close. A local drain in
+            // progress finishes on its own; the reader keeps what arrived.
+            let _ = self.send_close(true);
+            let close = self.close.lock().expect("close");
+            let mut pipe = self.pipe.lock().expect("pipe");
+            pipe.closed = true;
+            drop(pipe);
+            drop(close);
+            self.wake_readers();
+            return;
+        }
+        let mut close = self.close.lock().expect("close");
+        close.remote = true;
+        match close.remote_seq {
+            None => close.remote_seq = Some(seq),
+            Some(expected) if seq.wrapping_sub(expected) < (1 << 31) => {
+                close.remote_seq = Some(seq);
+            }
+            _ => {}
+        }
+        // The peer's recovery timers pace the wait: about twice its
+        // retransmission timeout once a round trip is measured, clamped to
+        // the CLOSE_GRACE bounds.
+        let grace = {
+            let state = self.send_window.lock().expect("UDP send window");
+            match state.recovery.mean {
+                None => CLOSE_GRACE_DEFAULT,
+                Some(mean) => mean
+                    .saturating_add(state.recovery.deviation.saturating_mul(4))
+                    .saturating_mul(2)
+                    .clamp(CLOSE_GRACE_MIN, CLOSE_GRACE_MAX),
+            }
+        };
+        close.remote_deadline = Some(received + grace);
+        drop(close);
+        // Tell the peer which sequence this side still misses, so the gap
+        // retransmission starts instead of waiting for the close deadline.
+        let _ = self.send_ack();
+        self.link.schedule(self.link.stamp(received + grace));
+    }
+
     fn send_close(&self, response: bool) {
         if self.link.alive.load(Ordering::SeqCst) {
             let seq = self.next_send.fetch_add(1, Ordering::Relaxed);
@@ -1491,10 +1676,129 @@ impl Sess {
         }
     }
 
+    /// Sends the local closeSessionRequest, assigning it the sequence number
+    /// this close already reserved. A retransmission of the request reuses the
+    /// same sequence, exactly as the data segments before it do.
+    /// Sends the local closeSessionRequest, assigning it the sequence number
+    /// this close reserved. The request is registered in the send window like
+    /// a data segment, so the tick retransmits it on the same timers, but it
+    /// is never acknowledged away by a cumulative ACK: only the peer's
+    /// closeSessionResponse or the retransmission limit finishes it.
+    fn send_close_request(&self, close: &mut CloseDrain) {
+        let seq = close.request_seq.get_or_insert_with(|| {
+            self.next_send.fetch_add(1, Ordering::Relaxed)
+        });
+        close.request_sent = true;
+        close.request_tx = close.request_tx.saturating_add(1);
+        let sent = Instant::now();
+        let mut state = self.send_window.lock().expect("UDP send window");
+        let timeout = if close.request_tx == 1 {
+            state.recovery.timeout(1)
+        } else {
+            state
+                .flights
+                .get(seq)
+                .map_or(state.recovery.timeout(close.request_tx), |flight| {
+                    flight.timeout.saturating_mul(2)
+                })
+        };
+        state.last_empty_ack = None;
+        state.flights.insert(
+            *seq,
+            Flight {
+                kind: CLOSE_REQUEST,
+                payload: Vec::new(),
+                sent,
+                timeout,
+                tx: 1,
+                fragment: 0,
+                duplicate_acks: 0,
+            },
+        );
+        drop(state);
+        let _ = self.emit(CLOSE_REQUEST, *seq, &[], false);
+        // A refused send — a full native queue — leaves the flight in place:
+        // its timeout arms the next drain pass, which re-emits the request
+        // instead of losing it behind a swallowed error.
+        let deadline = self.link.stamp(sent + timeout);
+        let earlier = deadline < self.retry_at.fetch_min(deadline, Ordering::Relaxed);
+        if earlier {
+            self.link.schedule(deadline);
+        }
+    }
+
+    /// The close drain drives the graceful close of a UDP session after the
+    /// application stopped writing. Data segments keep retransmitting until the
+    /// peer acknowledges them; the close request only follows the last of them,
+    /// so a lost segment can no longer vanish behind the close. A close that
+    /// stops making acknowledgement progress for CLOSE_STALL sends its request
+    /// without waiting for the remaining data, instead of hanging on a dead
+    /// path. Returns true when the close has finished and the session retires.
+    fn drain_close(&self, close: &mut CloseDrain) -> bool {
+        let now = Instant::now();
+        if !close.request_sent {
+            let stalled = close
+                .progress
+                .is_some_and(|at| now.saturating_duration_since(at) >= CLOSE_STALL);
+            let pending = {
+                let state = self.send_window.lock().expect("UDP send window");
+                // The close request itself has not been sent; everything in
+                // the window is data that must be acknowledged first.
+                !state.flights.is_empty()
+            };
+            if pending && !stalled {
+                // Data is still unacknowledged. The tick's retransmission loop
+                // keeps working on it; the close request stays behind.
+                return false;
+            }
+            self.send_close_request(close);
+            return false;
+        }
+        if close.request_tx >= CLOSE_TX_LIMIT {
+            return true;
+        }
+        let (elapsed, timeout) = {
+            let state = self.send_window.lock().expect("UDP send window");
+            let seq = close.request_seq.expect("the request has been sent");
+            match state.flights.get(&seq) {
+                None => return true,
+                Some(flight) => (now.saturating_duration_since(flight.sent), flight.timeout),
+            }
+        };
+        if elapsed < timeout {
+            return false;
+        }
+        self.send_close_request(close);
+        false
+    }
+
+    /// Ends the session at once, best-effort informing the peer. An abort is
+    /// for broken flows — a receive overflow, a failed handshake, an underlay
+    /// that went away: retransmitting unacknowledged data behind a close would
+    /// serve nothing, so nothing is drained.
+    fn abort(&self, request: bool) {
+        let first = {
+            let mut pipe = self.pipe.lock().expect("pipe");
+            let first = !self.closed.load(Ordering::SeqCst);
+            pipe.closed = true;
+            if matches!(pipe.phase, ClientPhase::Lazy(_)) {
+                pipe.phase = ClientPhase::Failed;
+            }
+            first
+        };
+        self.wake_readers();
+        self.send_cv.notify_all();
+        self.wake_sender();
+        if first && request && self.link.alive.load(Ordering::SeqCst) {
+            self.send_close(false);
+        }
+        self.finalize_close();
+    }
+
     fn shutdown(&self, request: bool) {
         let (first, was_started) = {
             let mut pipe = self.pipe.lock().expect("pipe");
-            let first = !self.closed.swap(true, Ordering::SeqCst);
+            let first = !self.closed.load(Ordering::SeqCst);
             pipe.closed = true;
             let started = !matches!(pipe.phase, ClientPhase::Lazy(_));
             if !started {
@@ -1502,36 +1806,84 @@ impl Sess {
             }
             (first, started)
         };
+        // Closing the pipe stops both directions of the application flow: the
+        // writer can no longer add segments, and the reader still drains what
+        // already arrived before it observes the end.
         self.wake_readers();
         self.send_cv.notify_all();
         self.wake_sender();
+        let mut draining = false;
         if first && request && was_started {
-            self.send_close(false);
+            let mut close = self.close.lock().expect("close");
+            if !close.requested {
+                close.requested = true;
+                close.progress.get_or_insert(Instant::now());
+            }
+            if self.link.tcp {
+                // A stream underlay is ordered and reliable: writing the close
+                // behind the data is enough, and the wire write blocks until
+                // the underlay takes it. There is nothing left to drain.
+                drop(close);
+                self.send_close(false);
+            } else if self.link.alive.load(Ordering::SeqCst) {
+                self.drain_close(&mut close);
+                draining = !drain_finished(&close);
+                self.draining
+                    .store(draining, Ordering::Release);
+            }
         }
-        if first {
-            let removed = self.link.remove(self);
-            if removed && !self.link.tcp && was_started {
-                let mut retired = self.link.retired.lock().expect("retired");
-                if retired.len() >= WINDOW as usize {
-                    if let Some(key) = retired
-                        .iter()
-                        .min_by_key(|(_, at)| **at)
-                        .map(|(key, _)| *key)
-                    {
-                        retired.remove(&key);
-                    }
-                }
-                retired.insert((self.peer, self.id), Instant::now());
-            }
-            self.send_window.lock().expect("UDP send window").flights.clear();
-            if self.link.role == Role::Client
-                && !self.link.reusable.load(Ordering::Acquire)
-                && self.link.session_count() == 0
-            {
-                self.link.close();
-            }
+        if first && !draining {
+            self.finalize_close();
+        } else if first {
+            // A UDP session still draining its close keeps its place in the
+            // session table and its retransmission state. The tick drives the
+            // drain to completion and then finalizes.
+            let at = self
+                .close
+                .lock()
+                .expect("close")
+                .progress
+                .expect("the drain just started")
+                + CLOSE_STALL;
+            self.link.schedule(self.link.stamp(at));
         }
     }
+
+    /// The session ends: no more retransmission, no more dispatch, and the
+    /// retired table answers retransmitted requests from the peer. Buffered
+    /// bytes stay readable; the reader learns of the end from the pipe.
+    fn finalize_close(&self) {
+        let first = !self.closed.swap(true, Ordering::SeqCst);
+        self.draining.store(false, Ordering::Release);
+        if !first {
+            return;
+        }
+        self.wake_readers();
+        self.send_cv.notify_all();
+        self.wake_sender();
+        let removed = self.link.remove(self);
+        if removed && !self.link.tcp {
+            let mut retired = self.link.retired.lock().expect("retired");
+            if retired.len() >= WINDOW as usize {
+                if let Some(key) = retired
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(key, _)| *key)
+                {
+                    retired.remove(&key);
+                }
+            }
+            retired.insert((self.peer, self.id), Instant::now());
+        }
+        self.send_window.lock().expect("UDP send window").flights.clear();
+        if self.link.role == Role::Client
+            && !self.link.reusable.load(Ordering::Acquire)
+            && self.link.session_count() == 0
+        {
+            self.link.close();
+        }
+    }
+
 
     fn write_initial(&self, payload: &[u8]) -> io::Result<()> {
         if payload.len() <= meta::MAX_SESSION_PAYLOAD
@@ -1551,7 +1903,7 @@ impl Sess {
         let _write = self.write_lock.lock().expect("write");
         let lazy = {
             let mut pipe = self.pipe.lock().expect("pipe");
-            if self.closed.load(Ordering::Acquire) {
+            if self.closed.load(Ordering::Acquire) || pipe.closed {
                 return Err(closed());
             }
             if matches!(pipe.phase, ClientPhase::Lazy(_)) {
@@ -1576,7 +1928,7 @@ impl Sess {
             if self.link.native.is_some() && error.kind() == io::ErrorKind::WouldBlock {
                 return error;
             }
-            self.shutdown(true);
+            self.abort(true);
             if kerlico_shared::udp_send_refused(&error) {
                 // A window or queue timeout after the first fragment is fatal.
                 // Never let a relay treat a closed stream as a refused datagram.
@@ -1618,7 +1970,7 @@ impl Sess {
                         Err(error) => {
                             if error.kind() != io::ErrorKind::TimedOut {
                                 self.pipe.lock().expect("pipe").phase = ClientPhase::Failed;
-                                self.shutdown(true);
+                                self.abort(true);
                             }
                             return Err(error);
                         }
@@ -1764,7 +2116,43 @@ impl Sess {
     }
 
     fn tick(&self) {
-        if self.link.tcp || self.closed.load(Ordering::SeqCst) {
+        if self.link.tcp {
+            return;
+        }
+        let mut close = self.close.lock().expect("close");
+        if close.remote && close.remote_deadline.is_some_and(|at| at <= Instant::now()) {
+            // The peer's close ran ahead of its data and the grace period let
+            // the retransmitted gaps arrive. Whatever is still missing is lost:
+            // record the truncation before the reader drains the prefix.
+            close.remote_deadline = None;
+            let truncated = {
+                let reorder = self.reorder.lock().expect("reorder");
+                close.remote_seq.is_some_and(|seq| reorder.next != seq)
+            };
+            if truncated {
+                self.truncated.store(true, Ordering::Release);
+            }
+            let local_drain = close.requested;
+            close.remote = false;
+            drop(close);
+            let _ = self.send_close(true);
+            self.wake_readers();
+            if !local_drain {
+                // The local side never asked to close: this retirement is the
+                // answer to the peer's request, not the start of a local drain.
+                self.pipe.lock().expect("pipe").closed = true;
+                self.finalize_close();
+            }
+            return;
+        }
+        let retire = close.requested && self.drain_close(&mut close);
+        drop(close);
+        if retire {
+            // The close request is retransmitted out: the session can retire.
+            self.finalize_close();
+            return;
+        }
+        if self.closed.load(Ordering::SeqCst) {
             return;
         }
         if self.last_rx.lock().expect("rx").elapsed() > DATA_IDLE {
@@ -1795,6 +2183,11 @@ impl Sess {
                 if now.saturating_duration_since(flight.sent) < flight.timeout {
                     continue;
                 }
+                if flight.kind == CLOSE_REQUEST {
+                    // The close request's retransmission budget belongs to the
+                    // close drain, which also counts its transmissions.
+                    continue;
+                }
                 if flight.tx >= 20 {
                     drop(state);
                     self.shutdown(false);
@@ -1823,6 +2216,18 @@ impl Sess {
         }
         if self.last_tx.lock().expect("tx").elapsed() > Duration::from_secs(5) {
             let _ = self.send_ack();
+        }
+        // Keep the timer armed while a close is draining or a remote close is
+        // holding the session open for its missing segments.
+        let close = self.close.lock().expect("close");
+        let drain_wait = if close.requested && !close.request_sent {
+            close.progress.map(|at| at + CLOSE_STALL)
+        } else {
+            None
+        };
+        let remote_wait = close.remote_deadline;
+        if let Some(at) = drain_wait.map(|at| self.link.stamp(at)).min(remote_wait.map(|at| self.link.stamp(at))) {
+            self.link.schedule(at);
         }
     }
 }
@@ -2185,10 +2590,25 @@ fn dispatch_with_wakes(
     }
     if incoming.meta.kind == CLOSE_REQUEST || incoming.meta.kind == CLOSE_RESPONSE {
         if let Some(sess) = existing {
-            if incoming.meta.kind == CLOSE_REQUEST {
-                sess.send_close(true);
+            if sess.link.tcp {
+                // A stream underlay delivers in order: a close behind the
+                // data is complete by construction. Answer and close at once.
+                if incoming.meta.kind == CLOSE_REQUEST {
+                    sess.send_close(true);
+                }
+                sess.shutdown(false);
+            } else if incoming.meta.kind == CLOSE_REQUEST {
+                sess.on_remote_close(incoming.meta.seq, received);
+            } else {
+                // Only a close request this side really sent accepts the
+                // response; a stray response for a never-sent request must
+                // not retire a live session.
+                let close = sess.close.lock().expect("close");
+                if close.request_sent {
+                    drop(close);
+                    sess.shutdown(false);
+                }
             }
-            sess.shutdown(false);
         }
         return;
     }
@@ -2280,6 +2700,9 @@ fn dispatch_with_wakes(
             }
             sess.request_ack();
         }
+        if !delivered.is_empty() {
+            sess.on_close_progress(received);
+        }
     }
 }
 
@@ -2313,12 +2736,12 @@ fn handshake(sess: Arc<Sess>, link: Arc<Link>) {
     let request = match read_socks(&sess) {
         Ok(request) => request,
         Err(_) => {
-            sess.shutdown(true);
+            sess.abort(true);
             return;
         }
     };
     if !sess.user.is_current() {
-        sess.shutdown(true);
+        sess.abort(true);
         return;
     }
     if sess.write_app(&socks_reply(), Some(HANDSHAKE_TIMEOUT)).is_err() {
@@ -2410,7 +2833,7 @@ fn open_connect(link: &Arc<Link>, target: &Target, early: &[u8]) -> io::Result<C
         .write_initial(&payload)
         .and_then(|_| read_socks_reply(&sess))
     {
-        sess.shutdown(true);
+        sess.abort(true);
         return Err(error);
     }
     Ok(Conn {
@@ -2752,7 +3175,9 @@ fn socks_reply() -> Vec<u8> {
 }
 
 fn write_frame(sess: &Sess, packet: &[u8]) -> io::Result<()> {
-    if sess.closed.load(Ordering::Acquire) {
+    // A closing session rejects new frames the same way a finalized one
+    // does, before any length or queue rule can answer instead.
+    if sess.closed.load(Ordering::Acquire) || sess.pipe.lock().expect("pipe").closed {
         return Err(closed());
     }
     // The SOCKS header and payload share the u16 length. Refuse the entire
@@ -3856,5 +4281,135 @@ mod tests {
         let (target, user) = server.join().unwrap();
         assert_eq!(user, "alice");
         assert_eq!(target.port, 443);
+    }
+
+    /// The regression for the official bug #332, receiver half: a close whose
+    /// sequence runs ahead of a missing data segment holds the session for a
+    /// grace period, then reports the truncation to the reader instead of a
+    /// clean end. A close matching the received data stays clean.
+    #[test]
+    fn close_ahead_of_missing_data_reports_truncation_after_grace() {
+        let sess = detached_session();
+        let link = Arc::clone(&sess.link);
+        // The peer sent two data segments; the first is still missing here.
+        // Deliver the second, then the close behind both.
+        fn data_incoming<'a>(sess: &Arc<Sess>, kind: u8, seq: u32, payload: &'a [u8]) -> Incoming<'a> {
+            Incoming {
+                peer: sess.peer,
+                meta: meta::parse(&meta::data(&Meta {
+                    kind,
+                    session: sess.id,
+                    seq,
+                    unack: 0,
+                    window: 16,
+                    fragment: 0,
+                    prefix: 0,
+                    payload_len: payload.len() as u16,
+                    suffix: 0,
+                    low_mode: 0,
+                    low_mask: 0,
+                    extracted: 0,
+                    rotation: 0,
+                }))
+                .unwrap(),
+                payload: Cow::Borrowed(payload),
+                source: PacketSource::Session(sess.clone()),
+            }
+        }
+        dispatch_with_wakes(&link, data_incoming(&sess, DATA_C2S, 1, b"second"), None);
+        dispatch_with_wakes(
+            &link,
+            Incoming {
+                peer: sess.peer,
+                meta: meta::parse(&meta::session(CLOSE_REQUEST, sess.id, 2, 0, 0)).unwrap(),
+                payload: Cow::Borrowed(&[]),
+                source: PacketSource::Session(sess.clone()),
+            },
+            None,
+        );
+        // The close arrived short: the grace period holds the session open.
+        assert!(!sess.closed.load(Ordering::Acquire));
+        let close = sess.close.lock().unwrap();
+        assert!(close.remote);
+        assert!(close.remote_deadline.is_some());
+        drop(close);
+        // Filling the gap before the deadline completes the close cleanly.
+        dispatch_with_wakes(&link, data_incoming(&sess, DATA_C2S, 0, b"first"), None);
+        let mut buf = [0; 64];
+        let n = sess.read_client(&mut buf, None).unwrap();
+        assert_eq!(&buf[..n], b"firstsecond");
+        assert_eq!(
+            sess.read_client(&mut buf, None).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(!sess.truncated.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn close_ahead_of_missing_data_truncates_when_the_gap_never_fills() {
+        let sess = detached_session();
+        let link = Arc::clone(&sess.link);
+        dispatch_with_wakes(
+            &link,
+            Incoming {
+                peer: sess.peer,
+                meta: meta::parse(&meta::session(CLOSE_REQUEST, sess.id, 1, 0, 0)).unwrap(),
+                payload: Cow::Borrowed(&[]),
+                source: PacketSource::Session(sess.clone()),
+            },
+            None,
+        );
+        let close = sess.close.lock().unwrap();
+        assert!(close.remote, "the close should hold for its grace period");
+        let _deadline = close.remote_deadline.expect("grace deadline");
+        drop(close);
+        // Expire the grace period without filling the gap.
+        sess.close.lock().unwrap().remote_deadline = Some(Instant::now() - Duration::from_millis(1));
+        sess.tick();
+        assert!(sess.truncated.load(Ordering::Acquire), "the close truncated");
+        assert!(sess.closed.load(Ordering::Acquire), "the session retired");
+        let mut buf = [0; 64];
+        assert_eq!(
+            sess.read_client(&mut buf, None).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[test]
+    fn local_close_waits_for_data_acknowledgement_before_the_request() {
+        let (sess, peer) = packet_session();
+        sess.next_send.store(1, Ordering::Relaxed);
+        sess.open_response.store(true, Ordering::Release);
+        sess.emit(DATA_S2C, 0, b"unacknowledged", true).unwrap();
+        let mut packet = [0; 2048];
+        peer.recv(&mut packet).unwrap();
+        sess.shutdown(true);
+        // The data is unacknowledged: the close request must stay behind it.
+        let close = sess.close.lock().unwrap();
+        assert!(close.requested);
+        assert!(!close.request_sent, "the close left behind unacknowledged data");
+        assert!(!drain_finished(&close), "the drain is still running");
+        drop(close);
+        assert!(!sess.closed.load(Ordering::Acquire), "the session keeps draining");
+        // Peer acknowledges the data: the next drain pass sends the request.
+        sess.on_ack(1, 16);
+        sess.tick();
+        let close = sess.close.lock().unwrap();
+        assert!(close.request_sent, "the close followed the acknowledged data");
+        drop(close);
+        // The request itself retransmits out and the session retires.
+        let _ = peer.recv(&mut packet);
+        for attempt in 2..=CLOSE_TX_LIMIT {
+            let mut close = sess.close.lock().unwrap();
+            close.request_tx = attempt;
+            if let Some(seq) = close.request_seq {
+                if let Some(flight) = sess.send_window.lock().unwrap().flights.get_mut(&seq) {
+                    flight.sent = Instant::now() - flight.timeout;
+                }
+            }
+            drop(close);
+        }
+        sess.tick();
+        assert!(sess.closed.load(Ordering::Acquire), "the close finished by retransmission limit");
     }
 }

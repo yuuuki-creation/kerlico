@@ -227,9 +227,10 @@ impl InboundStream for Stream {
 fn map_io(error: std::io::Error) -> PlaneFault {
     match error.kind() {
         ErrorKind::WouldBlock | ErrorKind::TimedOut => PlaneFault::Again,
-        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => {
-            PlaneFault::Closed
-        }
+        // The engine reports a close that arrived short of its announced
+        // sequence as ConnectionReset. That flow was truncated, not ended:
+        // surface it as a transport fault instead of a clean close.
+        ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe => PlaneFault::Closed,
         _ => PlaneFault::Transport,
     }
 }

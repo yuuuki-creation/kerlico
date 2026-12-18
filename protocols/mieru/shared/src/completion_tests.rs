@@ -698,3 +698,120 @@ fn queue_reads_keep_the_bytes() {
         conn.close();
     }
 }
+
+/// A relay that drops every `drop_each`-th datagram after the first
+/// `skip` from the client, and passes everything else through. Retransmissions
+/// arrive as new datagrams, so a lost segment always gets a later chance.
+struct GappedRelay {
+    peer: SocketAddr,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl GappedRelay {
+    fn new(server: SocketAddr, skip: usize, drop_each: usize) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = socket.local_addr().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            let mut client = None;
+            let mut index = 0usize;
+            let mut buf = [0; 65535];
+            while !stopping.load(Ordering::Acquire) {
+                match socket.recv_from(&mut buf) {
+                    Ok((n, source)) if source == server => {
+                        if let Some(client) = client {
+                            socket.send_to(&buf[..n], client).unwrap();
+                        }
+                    }
+                    Ok((n, source)) => {
+                        client = Some(source);
+                        let drop = index >= skip && (index - skip) % drop_each == 0;
+                        index += 1;
+                        if !drop {
+                            socket.send_to(&buf[..n], server).unwrap();
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(error) => panic!("relay: {error}"),
+                }
+            }
+        });
+        Self {
+            peer,
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for GappedRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+/// The regression for the official bug #332 shape: an application writes and
+/// closes at once over a lossy UDP path. The close request must wait for the
+/// data before it to be acknowledged — the retransmissions that follow fill
+/// the gaps the relay made, and the server reads the complete pattern rather
+/// than a truncated prefix that looks like a finished flow.
+#[test]
+fn udp_close_retransmits_unacknowledged_data_before_the_close() {
+    let server = Server::new(Transport::Udp, 1280);
+    let relay = GappedRelay::new(server.peer, 2, 7);
+    let client = Client::new(
+        vec![relay.peer],
+        account(),
+        ClientOptions {
+            transport: Transport::Udp,
+            mtu: 1280,
+            ..ClientOptions::default()
+        },
+    )
+    .unwrap();
+    let conn = client.open(&target()).unwrap();
+    let remote = server.next();
+    let pattern: Vec<u8> = (0..100_000u32).map(|i| (i * 13 + i / 7) as u8).collect();
+    conn.write_user(&pattern).unwrap();
+    conn.close();
+    let mut got: Vec<u8> = Vec::new();
+    let mut buf = vec![0; 32 * 1024];
+    while got.len() < pattern.len() {
+        let n = remote
+            .conn
+            .read_for(&mut buf, Duration::from_secs(5))
+            .unwrap();
+        assert!(n > 0, "the flow ended short at {}", got.len());
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, pattern);
+    // After the complete read, the close that follows is clean, not
+    // truncated. The close request may still be catching up with the last
+    // retransmitted segments, so give it the same window as the data.
+    let mut ended = None;
+    for _ in 0..50 {
+        let kind = remote
+            .conn
+            .read_for(&mut buf, Duration::from_millis(100))
+            .unwrap_err()
+            .kind();
+        if kind == io::ErrorKind::UnexpectedEof {
+            ended = Some(kind);
+            break;
+        }
+        assert_eq!(kind, io::ErrorKind::TimedOut, "the close never arrived");
+    }
+    assert_eq!(ended, Some(io::ErrorKind::UnexpectedEof));
+    client.close();
+    drop(relay);
+}

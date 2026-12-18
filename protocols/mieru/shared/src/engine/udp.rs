@@ -77,8 +77,8 @@ impl Timer {
 /// Loss decreases the congestion window once per recovery interval, rather than
 /// once for every packet in the same lost burst.
 pub(super) struct Recovery {
-    mean: Option<Duration>,
-    deviation: Duration,
+    pub(super) mean: Option<Duration>,
+    pub(super) deviation: Duration,
     threshold: u32,
     credit: u32,
     until: Option<u32>,

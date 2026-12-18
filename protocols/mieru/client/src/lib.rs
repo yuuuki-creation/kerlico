@@ -224,9 +224,10 @@ fn datagram_error(error: io::Error) -> io::Error {
 fn map_io(error: io::Error) -> PlaneFault {
     match error.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => PlaneFault::Again,
-        io::ErrorKind::UnexpectedEof
-        | io::ErrorKind::ConnectionReset
-        | io::ErrorKind::BrokenPipe => PlaneFault::Closed,
+        // The engine reports a close that arrived short of its announced
+        // sequence as ConnectionReset. That flow was truncated, not ended:
+        // surface it as a transport fault instead of a clean close.
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe => PlaneFault::Closed,
         _ => PlaneFault::Transport,
     }
 }
