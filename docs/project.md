@@ -326,22 +326,26 @@ flowchart TB
 ```mermaid
 flowchart TB
     subgraph TREE["CMake 工程"]
-        ROOT["CMakeLists.txt (root)"] --> LIBCORE["libkerlico-core<br/>领域类型: Settings/Destination/Handoff/<br/>InboundStream/Traffic/OpenError"]
-        ROOT --> LIBOUT["libkerlico-outbound<br/>唯一拨号: 原生/WARP/多落地<br/>failover/复制循环/UDP会话表"]
-        ROOT --> LIBPROTO["libkerlico-<proto><br/>每协议: 入站 + 落地客户端"]
+        ROOT["CMakeLists.txt (root)"] --> LIBCORE["libkerlico-core<br/>领域类型: Destination/Exit/Handoff/<br/>InboundStream/Stats"]
+        ROOT --> LIBOUT["libkerlico-outbound<br/>唯一拨号: 原生/多落地 failover/<br/>复制循环/默认族选择"]
+        ROOT --> LIBSERVER["libkerlico-server<br/>JSON 配置校验/节点工厂/DNS"]
+        ROOT --> LIBINBOUND["libkerlico-inbound<br/>SOCKS5 入站(CONNECT/UDP)"]
+        ROOT --> LIBPROTO["src/protocols/<proto><br/>每协议密码/协议层 + 入站"]
         ROOT --> BINSERVER["kerlico-server（唯一可执行程序）"]
-        ROOT --> LIBTLS["libkerlico-tls (基于 BoringSSL)"]
-        ROOT --> LIBWG["libkerlico-wg (WireGuard 引擎+WARP)"]
+        ROOT --> BSSL["third_party/boringssl<br/>(CMake 内联构建)"]
+        ROOT --> LSQUIC["third_party/lsquic<br/>(QUIC/HTTP3, hy2)"]
     end
-    LIBCORE --> LIBOUT --> BINSERVER
-    LIBPROTO --> BINSERVER
-    LIBTLS --> LIBPROTO
-    LIBWG --> BINSERVER
+    LIBCORE --> LIBOUT --> LIBSERVER
+    LIBINBOUND --> LIBSERVER
+    LIBPROTO --> LIBSERVER
+    BSSL --> LIBPROTO
+    LSQUIC --> LIBPROTO
+    LIBSERVER --> BINSERVER
 ```
 
 - 模块边界与 Rust 版一致：协议入站不拨号、出站唯一、落地客户端仅由服务端链接。
 - 不做客户端：没有本机 SOCKS5/HTTP 前端、没有 TUN 入口、没有 `kerlico-client` 可执行程序。连入本服务端的客户端由外部任意实现（官方 mita、Xray、sing-box 等）。
-- TLS 栈使用本机 cmake 独立构建的 BoringSSL（仓库内 vendored 源码）。
+- TLS/加密栈：BoringSSL（CMake 构建期内联构建为 imported target）；BLAKE2s（WireGuard）按 RFC 7693 自实现（BoringSSL 无 blake2s）；lsquic（MIT）作 hy2 的 QUIC/HTTP3 栈。
 - 构建系统 CMake ≥ 3.20，C++20，AppleClang 21 已验证可用。
 
 ## 6. 当前重写路线（阶段划分）
@@ -350,19 +354,30 @@ flowchart TB
 gantt
     dateFormat YYYY-MM-DD
     axisFormat %m-%d
-    section 核心骨架
-    CMake 工程 + 领域类型 + 复制循环 :c1, 2026-12-18, 3d
-    section 服务端
-    出站(原生) + 规则路由 + UDP会话 :c2, after c1, 4d
-    SOCKS5 入站(noauth/password, TCP+UDP) :c3, after c2, 3d
-    多落地注册表 + landingPolicies + failover :c4, after c3, 4d
-    DNS 模块 + FakeDNS :c5, after c4, 3d
-    gRPC API :c6, after c5, 2d
-    section 协议移植
-    ss2022 → wg → openvpn → anytls → mieru → hy2 → vless :c7, after c6, 40d
+    section 核心骨架（已完成）
+    CMake 工程 + 领域类型 + 复制循环 :done1, 2026-12-18, 1d
+    section 服务端（已完成）
+    出站(原生+默认族选择) + 规则路由 :done2, after done1, 1d
+    SOCKS5 入站(noauth/password, TCP+UDP ASSOCIATE) :done3, after done2, 1d
+    多落地注册表 + landingPolicies + failover :done4, after done3, 1d
+    JSON 配置(landings/landingAccess 校验) :done5, after done4, 1d
+    DNS 模块(hsots/上游校验) :done6, after done5, 1d
+    section 协议移植（核心已落地）
+    ss2022 密码层+TCP入站 :done7, after done6, 1d
+    AnyTLS(TLS) 入站 :done8, after done7, 1d
+    mieru keygen/AEAD + TCP入站 :done9, after done8, 1d
+    hy2(QUIC/HTTP3, lsquic) 入站 :done10, after done9, 1d
+    vless 编码/Vision/REALITY/TLS13 会话引擎 :done11, after done10, 2d
+    wg Noise(BLAKE2s/KDF/AEAD/消息) :done12, after done11, 1d
+    openvpn+tcp 包层(reliable/ack/reset/分帧) :done13, after done12, 1d
+    section 集成与互通（进行中）
+    协议节点接入 Server 工厂 :now1, after done13, 2d
+    与官方客户端互通测试 :now2, after now1, 5d
+    gRPC API + FakeDNS :now3, after now1, 3d
 ```
 
-移植顺序按依赖复杂度从低到高：ss2022（加密对称、无 TLS）→ wg（独立引擎）→ openvpn → anytls → mieru → hy2 → vless（REALITY/Vision/XHTTP 最复杂）。
+核心密码/协议层已按官方实现校准并全部带单测（本机 ctest 22/22）；
+当前阶段是把各协议入站接入 Server 工厂与官方互通测试。
 
 ### 6.1 移植保真原则
 
@@ -387,6 +402,8 @@ gantt
 
 ## 7. 环境备忘（本机）
 
-- AppleClang 21.0.0、C++20 可用；无系统 OpenSSL/OpenBrew；`/tmp/kerlico-cmake` 提供 cmake 4.5.1（构建 BoringSSL 已验证通过）。
-- BoringSSL 源码在 `vendor/rama-boring-sys/deps/boringssl`，CMake 直接构建成功（`-DBUILD_TESTING=OFF`）。
-- 验证命令以 CMake 目标为准；两叶子（client/server）依赖图仍须互不包含对方协议实现。
+- AppleClang 21.0.0、C++20；本机无 brew/系统 OpenSSL；cmake 4.5.1 装在 `/tmp/kerlico-cmake`（所有 cargo/cmake 命令先 `export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH`）。
+- BoringSSL 已移至 `third_party/boringssl`，根 CMake 的 `cmake/BuildBoringSSL.cmake` 构建期内联构建并导出 `kerlico-crypto`/`kerlico-ssl` imported target。
+- lsquic（含 ls-qpack/ls-hpack 子模块）在 `third_party/lsquic`，`cmake/BuildLsquic.cmake` 以 BoringSSL 后端构建为 `kerlico-quic`；其 bin 工具需 libevent（本机无，测试用自写 lsquic 客户端替代）。
+- 验证：`cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build --output-on-failure`（当前 22/22 通过）。
+- 测试用证书由 configure 阶段 openssl 生成到 `build/testdata/`。
