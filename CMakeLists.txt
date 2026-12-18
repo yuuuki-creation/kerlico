@@ -16,6 +16,9 @@ enable_testing()
 include(cmake/BuildBoringSSL.cmake)
 kerlico_build_boringssl()
 
+include(cmake/BuildLsquic.cmake)
+kerlico_build_lsquic()
+
 add_subdirectory(third_party/blake3)
 
 add_subdirectory(src)
