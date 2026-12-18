@@ -122,6 +122,32 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
         config.dns = std::move(*parsed_dns);
     }
 
+    // Optional gRPC management API configuration.
+    if (root.contains("api")) {
+        if (!root["api"].is_object()) {
+            error = "api is not a JSON object";
+            return std::nullopt;
+        }
+        const auto& api_obj = root["api"];
+        ApiConfig api;
+        api.listen = api_obj.value("listen", std::string("127.0.0.1"));
+        if (dns_wire::ip_literal_family(api.listen) == 0) {
+            error = "bad api listen address";
+            return std::nullopt;
+        }
+        if (!api_obj.contains("port") || !api_obj["port"].is_number_unsigned()) {
+            error = "bad api port";
+            return std::nullopt;
+        }
+        uint64_t p = api_obj["port"].get<uint64_t>();
+        if (p == 0 || p > 65535) {
+            error = "bad api port";
+            return std::nullopt;
+        }
+        api.port = static_cast<uint16_t>(p);
+        config.api = std::move(api);
+    }
+
     // Nodes.
     if (!root.contains("inbounds") || !root["inbounds"].is_array()) {
         error = "config needs an inbounds array";

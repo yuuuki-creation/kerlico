@@ -6,6 +6,7 @@
 #include "../core/domain.hpp"
 #include "../dns/dns.hpp"
 #include "../outbound/outbound.hpp"
+#include "api.hpp"
 
 #include <optional>
 #include <string>
@@ -45,6 +46,7 @@ struct LandingPolicyConfig {
 
 struct ServerConfig {
     DnsConfig dns;  // standalone DNS config; default-initialized so nodes always invoke DNS
+    std::optional<ApiConfig> api;
     std::vector<NodeConfig> nodes;
     std::vector<LandingEndpointConfig> landing_endpoints;
     std::vector<LandingPolicyConfig> landing_policies;

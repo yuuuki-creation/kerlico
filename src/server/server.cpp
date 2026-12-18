@@ -9,25 +9,44 @@
 
 #include <nlohmann/json.hpp>
 
+#include <fstream>
+#include <sstream>
+
 namespace kerlico {
 
 namespace {
 
 using json = nlohmann::json;
 
-// The SOCKS5 inbound bound to one node config. Owns its SocksInbound for as
-// long as the server lives.
+std::string load_pem_or_file(const std::string& text) {
+    if (text.empty() || text.find("-----BEGIN") != std::string::npos) {
+        return text;
+    }
+    std::ifstream in(text, std::ios::binary);
+    if (!in) return text;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+std::string setting_of(const Settings& s, const char* key, const char* alt_key = nullptr) {
+    if (auto it = s.find(key); it != s.end()) return it->second;
+    if (alt_key != nullptr) {
+        if (auto it = s.find(alt_key); it != s.end()) return it->second;
+    }
+    return {};
+}
+
 class SocksNode {
 public:
-    static bool create(const NodeConfig& node, Outbound& outbound, Stats& stats,
-                       std::vector<std::unique_ptr<SocksNode>>& alive) {
+    static std::unique_ptr<SocksNode> create(const NodeConfig& node, Outbound& outbound,
+                                             Stats& stats, bool& is_password) {
         json settings = json::parse(node.settings_json, nullptr, false);
-        bool password =
+        is_password =
             settings.is_object() && settings.value("auth", std::string()) == "password";
 
-        auto inbound = std::make_unique<SocksInbound>(node.tag, outbound, stats, password);
+        auto inbound = std::make_unique<SocksInbound>(node.tag, outbound, stats, is_password);
 
-        // Accounts: {email, user, pass} entries from the users array.
         if (!node.accounts_json.empty()) {
             json users = json::parse(node.accounts_json, nullptr, false);
             if (users.is_array()) {
@@ -37,7 +56,7 @@ public:
                     account.user = user.value("user", std::string());
                     account.pass = user.value("pass", std::string());
                     if (account.email.empty() || account.user.empty() || account.pass.empty()) {
-                        continue;  // malformed entries were rejected at parse
+                        continue;
                     }
                     inbound->add_user(account);
                 }
@@ -45,31 +64,19 @@ public:
         }
 
         if (!inbound->listen(node.listen, node.port)) {
-            return false;
+            return nullptr;
         }
-        alive.push_back(std::make_unique<SocksNode>(std::move(inbound)));
-        return true;
+        return std::make_unique<SocksNode>(std::move(inbound));
     }
 
     explicit SocksNode(std::unique_ptr<SocksInbound> inbound) : inbound_(std::move(inbound)) {}
+
+    SocksInbound* raw() { return inbound_.get(); }
 
 private:
     std::unique_ptr<SocksInbound> inbound_;
 };
 
-}  // namespace
-
-Server::Server() = default;
-Server::~Server() = default;
-
-void Server::register_inbound(const std::string& protocol, InboundFactory factory) {
-    factories_[protocol] = std::move(factory);
-}
-
-namespace {
-
-// The node's protocol-level settings arrive as JSON text in
-// NodeConfig::settings_json; these helpers read from it.
 std::string protocol_setting(const NodeConfig& node, const char* key) {
     json settings = json::parse(node.settings_json, nullptr, false);
     if (!settings.is_object()) return {};
@@ -80,8 +87,8 @@ std::string protocol_setting(const NodeConfig& node, const char* key) {
 
 struct ProtocolAccount {
     std::string email;
-    std::string password;  // the raw password field
-    json fields;           // all account fields for keyed lookup
+    std::string password;
+    json fields;
 };
 
 std::vector<ProtocolAccount> protocol_accounts(const NodeConfig& node) {
@@ -142,19 +149,52 @@ std::optional<std::array<uint8_t, 8>> parse_short_id_hex(const std::string& text
 
 }  // namespace
 
+Server::Server() = default;
+Server::~Server() = default;
+
+void Server::register_inbound(const std::string& protocol, InboundFactory factory) {
+    factories_[protocol] = std::move(factory);
+}
+
+void Server::register_user_ops(
+    const std::string& node_tag,
+    std::function<bool(const std::string& email, const Settings& settings)> add_fn,
+    std::function<bool(const std::string& email)> remove_fn) {
+    std::lock_guard<std::mutex> lock(user_ops_mutex_);
+    user_ops_[node_tag] = NodeUserOps{std::move(add_fn), std::move(remove_fn)};
+}
+
+bool Server::add_user(const std::string& node_tag, const std::string& email,
+                      const Settings& settings) {
+    if (node_tag.empty() || email.empty() || email.find('>') != std::string::npos) return false;
+    std::function<bool(const std::string&, const Settings&)> fn;
+    {
+        std::lock_guard<std::mutex> lock(user_ops_mutex_);
+        auto it = user_ops_.find(node_tag);
+        if (it == user_ops_.end()) return false;
+        fn = it->second.add;
+    }
+    return fn && fn(email, settings);
+}
+
+bool Server::remove_user(const std::string& node_tag, const std::string& email) {
+    if (node_tag.empty() || email.empty()) return false;
+    std::function<bool(const std::string&)> fn;
+    {
+        std::lock_guard<std::mutex> lock(user_ops_mutex_);
+        auto it = user_ops_.find(node_tag);
+        if (it == user_ops_.end()) return false;
+        fn = it->second.remove;
+    }
+    return fn && fn(email);
+}
+
 void Server::install_landings(const ServerConfig& config, std::string& error) {
-    // Named endpoints. The dial function is protocol-specific; the baseline
-    // accepts the SOCKS landing (a client connection to a remote SOCKS5
-    // server) — other protocols register through the same path as they are
-    // ported. Unknown protocols are rejected so a config never silently
-    // loses an endpoint.
     for (const auto& endpoint : config.landing_endpoints) {
         if (endpoint.protocol != "socks") {
             error = "landing protocol not compiled: " + endpoint.protocol;
             return;
         }
-        // Register baseline placeholder or dialer; full dialers are wired in
-        // the landing factory table.
     }
     for (const auto& policy : config.landing_policies) {
         outbound_.add_landing_policy({policy.name, policy.targets});
@@ -206,6 +246,25 @@ bool Server::start(const ServerConfig& config, std::string& error) {
             return false;
         }
     }
+
+    // 4. Start optional gRPC management API over HTTP/2.
+    if (config.api.has_value()) {
+        auto api = std::make_unique<GrpcApiServer>(
+            stats_,
+            [this](const std::string& tag, const std::string& email, const Settings& s) {
+                return this->add_user(tag, email, s);
+            },
+            [this](const std::string& tag, const std::string& email) {
+                return this->remove_user(tag, email);
+            });
+        if (!api->start(config.api->listen, config.api->port)) {
+            error = "api failed to bind " + config.api->listen + ":" +
+                    std::to_string(config.api->port);
+            return false;
+        }
+        api_server_ = std::move(api);
+    }
+
     return true;
 }
 
@@ -216,12 +275,24 @@ bool Server::run(const std::string& config_text, std::string& error) {
     install_landings(*config, error);
     if (!error.empty()) return false;
 
-    // The built-in SOCKS5 inbound; other protocols register the same way as
-    // they are ported. Nodes live as long as this Server instance.
     register_inbound("socks", [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
-        std::vector<std::unique_ptr<SocksNode>> created;
-        if (!SocksNode::create(node, outbound, stats, created)) return false;
-        for (auto& handle : created) own_node(std::move(handle));
+        bool is_password = false;
+        auto created = SocksNode::create(node, outbound, stats, is_password);
+        if (!created) return false;
+        SocksInbound* ptr = created->raw();
+        if (is_password) {
+            register_user_ops(
+                node.tag,
+                [ptr](const std::string& email, const Settings& s) {
+                    std::string u = setting_of(s, "user", "username");
+                    std::string p = setting_of(s, "pass", "password");
+                    if (u.empty() || p.empty()) return false;
+                    ptr->add_user(SocksAccount{email, std::move(u), std::move(p)});
+                    return true;
+                },
+                [ptr](const std::string& email) { return ptr->remove_user(email); });
+        }
+        own_node(std::move(created));
         return true;
     });
 
@@ -230,23 +301,40 @@ bool Server::run(const std::string& config_text, std::string& error) {
         auto inbound = std::make_unique<Ss2022Inbound>(node.tag, outbound, stats,
                                                        protocol_setting(node, "method"));
         for (const auto& account : protocol_accounts(node)) {
-            inbound->add_user({account.email, account.password});
+            std::string pw = account.password.empty() ? account_user_key(account, "key")
+                                                      : account.password;
+            inbound->add_user({account.email, pw});
         }
         if (!inbound->listen(node.listen, node.port)) return false;
+        Ss2022Inbound* ptr = inbound.get();
+        register_user_ops(
+            node.tag,
+            [ptr](const std::string& email, const Settings& s) {
+                std::string pw = setting_of(s, "password", "key");
+                return ptr->add_user({email, pw});
+            },
+            [ptr](const std::string& email) { return ptr->remove_user(email); });
         own_node(std::move(inbound));
         return true;
     });
 
     register_inbound("anytls", [this](const NodeConfig& node, Outbound& outbound,
                                       Stats& stats) {
-        auto cert = protocol_setting(node, "certificate");
-        auto key = protocol_setting(node, "privateKey");
+        auto cert = load_pem_or_file(protocol_setting(node, "certificate"));
+        auto key = load_pem_or_file(protocol_setting(node, "privateKey"));
         if (cert.empty() || key.empty()) return false;
         auto inbound = std::make_unique<AnyTlsInbound>(node.tag, outbound, stats);
         for (const auto& account : protocol_accounts(node)) {
             inbound->add_user({account.email, account.password});
         }
         if (!inbound->listen(node.listen, node.port, cert, key)) return false;
+        AnyTlsInbound* ptr = inbound.get();
+        register_user_ops(
+            node.tag,
+            [ptr](const std::string& email, const Settings& s) {
+                return ptr->add_user({email, setting_of(s, "password")});
+            },
+            [ptr](const std::string& email) { return ptr->remove_user(email); });
         own_node(std::move(inbound));
         return true;
     });
@@ -261,27 +349,40 @@ bool Server::run(const std::string& config_text, std::string& error) {
             inbound->add_user({account.email, username, password});
         }
         if (!inbound->listen(node.listen, node.port)) return false;
+        MieruInbound* ptr = inbound.get();
+        register_user_ops(
+            node.tag,
+            [ptr](const std::string& email, const Settings& s) {
+                return ptr->add_user({email, setting_of(s, "username"), setting_of(s, "password")});
+            },
+            [ptr](const std::string& email) { return ptr->remove_user(email); });
         own_node(std::move(inbound));
         return true;
     });
 
     register_inbound("hy2", [this](const NodeConfig& node, Outbound& outbound,
                                   Stats& stats) {
-        auto cert = protocol_setting(node, "certificate");
-        auto key = protocol_setting(node, "privateKey");
+        auto cert = load_pem_or_file(protocol_setting(node, "certificate"));
+        auto key = load_pem_or_file(protocol_setting(node, "privateKey"));
         if (cert.empty() || key.empty()) return false;
         auto inbound = std::make_unique<Hy2Inbound>(node.tag, outbound, stats);
         for (const auto& account : protocol_accounts(node)) {
             inbound->add_user({account.email, account.password});
         }
         if (!inbound->listen(node.listen, node.port, cert, key)) return false;
+        Hy2Inbound* ptr = inbound.get();
+        register_user_ops(
+            node.tag,
+            [ptr](const std::string& email, const Settings& s) {
+                return ptr->add_user({email, setting_of(s, "password")});
+            },
+            [ptr](const std::string& email) { return ptr->remove_user(email); });
         own_node(std::move(inbound));
         return true;
     });
 
     register_inbound("vless", [this](const NodeConfig& node, Outbound& outbound,
                                     Stats& stats) {
-        // REALITY settings from the node config.
         auto private_key = protocol_setting(node, "privateKey");
         auto server_name_text = protocol_setting(node, "serverNames");
         auto short_id_text = protocol_setting(node, "shortIds");
@@ -295,21 +396,36 @@ bool Server::run(const std::string& config_text, std::string& error) {
         for (auto& id : split_list(short_id_text)) {
             if (auto parsed = parse_short_id_hex(id)) short_ids.insert(*parsed);
         }
+        if (short_ids.empty()) {
+            // Allow empty shortId ("") when shortIds is omitted or empty.
+            short_ids.insert(std::array<uint8_t, 8>{});
+        }
         auto colon = target.rfind(':');
         if (colon == std::string::npos) return false;
         auto dest_host = target.substr(0, colon);
         uint16_t dest_port = uint16_t(std::stoi(target.substr(colon + 1)));
         if (server_names.empty() || dest_port == 0) return false;
 
+        std::string node_flow = protocol_setting(node, "flow");
         auto inbound = std::make_unique<VlessInbound>(node.tag, outbound, stats);
         for (const auto& account : protocol_accounts(node)) {
-            inbound->add_user({account.email, account_user_key(account, "id"),
-                               account_user_key(account, "flow")});
+            std::string flow = account_user_key(account, "flow");
+            if (flow.empty()) flow = node_flow;
+            inbound->add_user({account.email, account_user_key(account, "id"), flow});
         }
         if (!inbound->listen(node.listen, node.port, private_key, server_names,
                               short_ids, dest_host, dest_port)) {
             return false;
         }
+        VlessInbound* ptr = inbound.get();
+        register_user_ops(
+            node.tag,
+            [ptr, node_flow](const std::string& email, const Settings& s) {
+                std::string flow = setting_of(s, "flow");
+                if (flow.empty()) flow = node_flow;
+                return ptr->add_user({email, setting_of(s, "id"), flow});
+            },
+            [ptr](const std::string& email) { return ptr->remove_user(email); });
         own_node(std::move(inbound));
         return true;
     });
