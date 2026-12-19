@@ -1,0 +1,1642 @@
+#include "ip_stack.hpp"
+
+#include <openssl/rand.h>
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cstring>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+namespace kerlico::wg::stack {
+
+namespace {
+
+constexpr uint8_t kProtoIcmpV4 = 1;
+constexpr uint8_t kProtoTcp = 6;
+constexpr uint8_t kProtoUdp = 17;
+constexpr uint8_t kProtoIcmpV6 = 58;
+
+constexpr uint8_t kTcpFin = 0x01;
+constexpr uint8_t kTcpSyn = 0x02;
+constexpr uint8_t kTcpRst = 0x04;
+constexpr uint8_t kTcpPsh = 0x08;
+constexpr uint8_t kTcpAck = 0x10;
+
+constexpr size_t kMaxRcvBuffer = 256 * 1024;
+constexpr size_t kMaxSndBuffer = 256 * 1024;
+constexpr size_t kMaxOooSegments = 64;
+constexpr int kMaxTcpRetries = 8;
+constexpr int kUdpIdleSeconds = 60;
+
+inline bool seq_lt(uint32_t a, uint32_t b) {
+    return static_cast<int32_t>(a - b) < 0;
+}
+inline bool seq_le(uint32_t a, uint32_t b) {
+    return static_cast<int32_t>(a - b) <= 0;
+}
+inline bool seq_gt(uint32_t a, uint32_t b) {
+    return static_cast<int32_t>(a - b) > 0;
+}
+inline bool seq_ge(uint32_t a, uint32_t b) {
+    return static_cast<int32_t>(a - b) >= 0;
+}
+
+uint32_t random_u32() {
+    uint32_t v = 0;
+    if (RAND_bytes(reinterpret_cast<uint8_t*>(&v), sizeof(v)) != 1) {
+        v = 0x12345678u;
+    }
+    return v;
+}
+
+uint32_t ones_complement_add(const uint8_t* data, size_t len, uint32_t sum = 0) {
+    size_t i = 0;
+    while (i + 1 < len) {
+        sum += (uint32_t(data[i]) << 8) | uint32_t(data[i + 1]);
+        i += 2;
+    }
+    if (i < len) {
+        sum += (uint32_t(data[i]) << 8);
+    }
+    return sum;
+}
+
+uint16_t fold_and_complement(uint32_t sum) {
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return static_cast<uint16_t>(~sum & 0xFFFFu);
+}
+
+uint16_t pseudo_header_checksum(const IpAddr& src, const IpAddr& dst,
+                                uint8_t proto, const uint8_t* l4, size_t l4_len) {
+    uint32_t sum = 0;
+    if (src.is_v4()) {
+        sum = ones_complement_add(src.bytes.data(), 4, sum);
+        sum = ones_complement_add(dst.bytes.data(), 4, sum);
+        sum += uint32_t(proto);
+        sum += static_cast<uint32_t>(l4_len & 0xFFFFu);
+    } else {
+        sum = ones_complement_add(src.bytes.data(), 16, sum);
+        sum = ones_complement_add(dst.bytes.data(), 16, sum);
+        sum += static_cast<uint32_t>((l4_len >> 16) & 0xFFFFu);
+        sum += static_cast<uint32_t>(l4_len & 0xFFFFu);
+        sum += uint32_t(proto);
+    }
+    sum = ones_complement_add(l4, l4_len, sum);
+    return fold_and_complement(sum);
+}
+
+std::vector<uint8_t> wrap_ip_header(const IpAddr& src, const IpAddr& dst,
+                                    uint8_t proto, const uint8_t* l4,
+                                    size_t l4_len, uint16_t ip_id) {
+    std::vector<uint8_t> pkt;
+    if (src.is_v4()) {
+        size_t total_len = 20 + l4_len;
+        pkt.resize(total_len, 0);
+        pkt[0] = 0x45;
+        pkt[1] = 0x00;
+        pkt[2] = static_cast<uint8_t>((total_len >> 8) & 0xFFu);
+        pkt[3] = static_cast<uint8_t>(total_len & 0xFFu);
+        pkt[4] = static_cast<uint8_t>((ip_id >> 8) & 0xFFu);
+        pkt[5] = static_cast<uint8_t>(ip_id & 0xFFu);
+        pkt[6] = 0x40;  // DF
+        pkt[7] = 0x00;
+        pkt[8] = 64;    // TTL
+        pkt[9] = proto;
+        std::memcpy(pkt.data() + 12, src.bytes.data(), 4);
+        std::memcpy(pkt.data() + 16, dst.bytes.data(), 4);
+        uint16_t csum = fold_and_complement(ones_complement_add(pkt.data(), 20));
+        pkt[10] = static_cast<uint8_t>((csum >> 8) & 0xFFu);
+        pkt[11] = static_cast<uint8_t>(csum & 0xFFu);
+        if (l4_len > 0 && l4 != nullptr) {
+            std::memcpy(pkt.data() + 20, l4, l4_len);
+        }
+    } else {
+        pkt.resize(40 + l4_len, 0);
+        pkt[0] = 0x60;
+        pkt[1] = 0x00;
+        pkt[2] = 0x00;
+        pkt[3] = 0x00;
+        pkt[4] = static_cast<uint8_t>((l4_len >> 8) & 0xFFu);
+        pkt[5] = static_cast<uint8_t>(l4_len & 0xFFu);
+        pkt[6] = proto;
+        pkt[7] = 64;  // Hop Limit
+        std::memcpy(pkt.data() + 8, src.bytes.data(), 16);
+        std::memcpy(pkt.data() + 24, dst.bytes.data(), 16);
+        if (l4_len > 0 && l4 != nullptr) {
+            std::memcpy(pkt.data() + 40, l4, l4_len);
+        }
+    }
+    return pkt;
+}
+
+std::vector<uint8_t> build_tcp_ip_packet(const IpAddr& src_ip, uint16_t src_port,
+                                         const IpAddr& dst_ip, uint16_t dst_port,
+                                         uint32_t seq, uint32_t ack,
+                                         uint8_t flags, uint16_t window,
+                                         const std::vector<uint8_t>& options,
+                                         const uint8_t* payload, size_t payload_len,
+                                         uint16_t ip_id) {
+    size_t padded_opts = (options.size() + 3) & ~size_t(3);
+    size_t tcp_hdr_len = 20 + padded_opts;
+    size_t tcp_total = tcp_hdr_len + payload_len;
+    std::vector<uint8_t> tcp(tcp_total, 0);
+
+    tcp[0] = static_cast<uint8_t>((src_port >> 8) & 0xFFu);
+    tcp[1] = static_cast<uint8_t>(src_port & 0xFFu);
+    tcp[2] = static_cast<uint8_t>((dst_port >> 8) & 0xFFu);
+    tcp[3] = static_cast<uint8_t>(dst_port & 0xFFu);
+    tcp[4] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
+    tcp[5] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
+    tcp[6] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+    tcp[7] = static_cast<uint8_t>(seq & 0xFFu);
+    tcp[8] = static_cast<uint8_t>((ack >> 24) & 0xFFu);
+    tcp[9] = static_cast<uint8_t>((ack >> 16) & 0xFFu);
+    tcp[10] = static_cast<uint8_t>((ack >> 8) & 0xFFu);
+    tcp[11] = static_cast<uint8_t>(ack & 0xFFu);
+    tcp[12] = static_cast<uint8_t>((tcp_hdr_len / 4) << 4);
+    tcp[13] = flags;
+    tcp[14] = static_cast<uint8_t>((window >> 8) & 0xFFu);
+    tcp[15] = static_cast<uint8_t>(window & 0xFFu);
+
+    if (!options.empty()) {
+        std::memcpy(tcp.data() + 20, options.data(), options.size());
+        for (size_t i = options.size(); i < padded_opts; ++i) {
+            tcp[20 + i] = 1;  // NOP padding
+        }
+    }
+    if (payload_len > 0 && payload != nullptr) {
+        std::memcpy(tcp.data() + tcp_hdr_len, payload, payload_len);
+    }
+
+    uint16_t csum = pseudo_header_checksum(src_ip, dst_ip, kProtoTcp,
+                                           tcp.data(), tcp.size());
+    tcp[16] = static_cast<uint8_t>((csum >> 8) & 0xFFu);
+    tcp[17] = static_cast<uint8_t>(csum & 0xFFu);
+
+    return wrap_ip_header(src_ip, dst_ip, kProtoTcp, tcp.data(), tcp.size(), ip_id);
+}
+
+struct ParsedIpPacket {
+    IpAddr src{};
+    IpAddr dst{};
+    uint8_t proto{0};
+    const uint8_t* l4{nullptr};
+    size_t l4_len{0};
+};
+
+std::optional<ParsedIpPacket> parse_ip_packet(const uint8_t* data, size_t len) {
+    if (data == nullptr || len < 20) return std::nullopt;
+    uint8_t version = data[0] >> 4;
+    if (version == 4) {
+        size_t ihl = static_cast<size_t>(data[0] & 0x0Fu) * 4;
+        if (ihl < 20 || ihl > len) return std::nullopt;
+        uint16_t total_len = static_cast<uint16_t>((uint16_t(data[2]) << 8) | data[3]);
+        if (total_len < ihl || total_len > len) return std::nullopt;
+        // Reject fragmented IPv4 packets (MF=0x2000 or offset != 0).
+        uint16_t frag = static_cast<uint16_t>((uint16_t(data[6]) << 8) | data[7]);
+        if ((frag & 0x3FFFu) != 0) return std::nullopt;
+        if (fold_and_complement(ones_complement_add(data, ihl)) != 0) {
+            return std::nullopt;
+        }
+        ParsedIpPacket out;
+        out.src.family = 4;
+        out.dst.family = 4;
+        std::memcpy(out.src.bytes.data(), data + 12, 4);
+        std::memcpy(out.dst.bytes.data(), data + 16, 4);
+        out.proto = data[9];
+        out.l4 = data + ihl;
+        out.l4_len = total_len - ihl;
+        return out;
+    }
+    if (version == 6) {
+        if (len < 40) return std::nullopt;
+        uint16_t pay_len = static_cast<uint16_t>((uint16_t(data[4]) << 8) | data[5]);
+        if (40 + static_cast<size_t>(pay_len) > len) return std::nullopt;
+        ParsedIpPacket out;
+        out.src.family = 6;
+        out.dst.family = 6;
+        std::memcpy(out.src.bytes.data(), data + 8, 16);
+        std::memcpy(out.dst.bytes.data(), data + 24, 16);
+
+        uint8_t next_hdr = data[6];
+        size_t offset = 40;
+        size_t total = 40 + static_cast<size_t>(pay_len);
+        for (int ext = 0; ext < 6; ++ext) {
+            if (next_hdr == 0 || next_hdr == 43 || next_hdr == 60) {
+                if (offset + 8 > total) return std::nullopt;
+                size_t ext_len = (static_cast<size_t>(data[offset + 1]) + 1) * 8;
+                if (offset + ext_len > total) return std::nullopt;
+                next_hdr = data[offset];
+                offset += ext_len;
+            } else {
+                break;
+            }
+        }
+        out.proto = next_hdr;
+        out.l4 = data + offset;
+        out.l4_len = total - offset;
+        return out;
+    }
+    return std::nullopt;
+}
+
+struct ParsedTcpSegment {
+    uint16_t src_port{0};
+    uint16_t dst_port{0};
+    uint32_t seq{0};
+    uint32_t ack{0};
+    uint8_t flags{0};
+    uint16_t window{0};
+    std::optional<uint16_t> mss;
+    std::optional<uint8_t> ws_shift;
+    const uint8_t* payload{nullptr};
+    size_t payload_len{0};
+};
+
+std::optional<ParsedTcpSegment> parse_tcp_segment(const IpAddr& src_ip,
+                                                  const IpAddr& dst_ip,
+                                                  const uint8_t* l4,
+                                                  size_t l4_len) {
+    if (l4 == nullptr || l4_len < 20) return std::nullopt;
+    size_t hdr_len = static_cast<size_t>(l4[12] >> 4) * 4;
+    if (hdr_len < 20 || hdr_len > l4_len) return std::nullopt;
+    if (pseudo_header_checksum(src_ip, dst_ip, kProtoTcp, l4, l4_len) != 0) {
+        return std::nullopt;
+    }
+    ParsedTcpSegment seg;
+    seg.src_port = static_cast<uint16_t>((uint16_t(l4[0]) << 8) | l4[1]);
+    seg.dst_port = static_cast<uint16_t>((uint16_t(l4[2]) << 8) | l4[3]);
+    if (seg.src_port == 0 || seg.dst_port == 0) return std::nullopt;
+    seg.seq = (uint32_t(l4[4]) << 24) | (uint32_t(l4[5]) << 16) |
+              (uint32_t(l4[6]) << 8) | uint32_t(l4[7]);
+    seg.ack = (uint32_t(l4[8]) << 24) | (uint32_t(l4[9]) << 16) |
+              (uint32_t(l4[10]) << 8) | uint32_t(l4[11]);
+    seg.flags = l4[13];
+    seg.window = static_cast<uint16_t>((uint16_t(l4[14]) << 8) | l4[15]);
+    seg.payload = l4 + hdr_len;
+    seg.payload_len = l4_len - hdr_len;
+
+    // Parse TCP options (MSS=2, WS=3).
+    size_t opt_pos = 20;
+    while (opt_pos < hdr_len) {
+        uint8_t kind = l4[opt_pos];
+        if (kind == 0) break;  // EOL
+        if (kind == 1) {       // NOP
+            ++opt_pos;
+            continue;
+        }
+        if (opt_pos + 1 >= hdr_len) break;
+        uint8_t olen = l4[opt_pos + 1];
+        if (olen < 2 || opt_pos + olen > hdr_len) break;
+        if (kind == 2 && olen == 4) {
+            uint16_t mss = static_cast<uint16_t>((uint16_t(l4[opt_pos + 2]) << 8) |
+                                                 l4[opt_pos + 3]);
+            seg.mss = mss;
+        } else if (kind == 3 && olen == 3) {
+            seg.ws_shift = std::min<uint8_t>(l4[opt_pos + 2], 14);
+        }
+        opt_pos += olen;
+    }
+    return seg;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- IpAddr ---
+
+std::optional<IpAddr> IpAddr::parse(const std::string& text) {
+    IpAddr addr;
+    in_addr v4{};
+    if (::inet_pton(AF_INET, text.c_str(), &v4) == 1) {
+        addr.family = 4;
+        std::memcpy(addr.bytes.data(), &v4, 4);
+        return addr;
+    }
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, text.c_str(), &v6) == 1) {
+        addr.family = 6;
+        std::memcpy(addr.bytes.data(), &v6, 16);
+        return addr;
+    }
+    return std::nullopt;
+}
+
+std::string IpAddr::to_string() const {
+    if (family == 4) {
+        char buf[INET_ADDRSTRLEN] = {0};
+        if (::inet_ntop(AF_INET, bytes.data(), buf, sizeof(buf)) != nullptr) {
+            return std::string(buf);
+        }
+    } else if (family == 6) {
+        char buf[INET6_ADDRSTRLEN] = {0};
+        if (::inet_ntop(AF_INET6, bytes.data(), buf, sizeof(buf)) != nullptr) {
+            return std::string(buf);
+        }
+    }
+    return {};
+}
+
+std::optional<IpCidr> IpCidr::parse(const std::string& text) {
+    auto slash = text.find('/');
+    std::string ip_part = (slash == std::string::npos) ? text : text.substr(0, slash);
+    auto ip = IpAddr::parse(ip_part);
+    if (!ip.has_value()) return std::nullopt;
+
+    int max_prefix = ip->is_v4() ? 32 : 128;
+    int prefix = max_prefix;
+    if (slash != std::string::npos) {
+        std::string pstr = text.substr(slash + 1);
+        if (pstr.empty()) return std::nullopt;
+        for (char c : pstr) {
+            if (c < '0' || c > '9') return std::nullopt;
+        }
+        try {
+            prefix = std::stoi(pstr);
+        } catch (...) {
+            return std::nullopt;
+        }
+        if (prefix < 0 || prefix > max_prefix) return std::nullopt;
+    }
+
+    IpCidr cidr;
+    cidr.network.family = ip->family;
+    cidr.prefix = prefix;
+    int full_bytes = prefix / 8;
+    int rem_bits = prefix % 8;
+    if (full_bytes > 0) {
+        std::memcpy(cidr.network.bytes.data(), ip->bytes.data(), static_cast<size_t>(full_bytes));
+    }
+    if (rem_bits > 0) {
+        uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - rem_bits));
+        cidr.network.bytes[static_cast<size_t>(full_bytes)] =
+            static_cast<uint8_t>(ip->bytes[static_cast<size_t>(full_bytes)] & mask);
+    }
+    return cidr;
+}
+
+bool IpCidr::contains(const IpAddr& addr) const {
+    if (addr.family != network.family || !addr.valid()) return false;
+    int full_bytes = prefix / 8;
+    int rem_bits = prefix % 8;
+    if (full_bytes > 0 &&
+        std::memcmp(addr.bytes.data(), network.bytes.data(), static_cast<size_t>(full_bytes)) != 0) {
+        return false;
+    }
+    if (rem_bits > 0) {
+        uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - rem_bits));
+        if ((addr.bytes[static_cast<size_t>(full_bytes)] & mask) !=
+            network.bytes[static_cast<size_t>(full_bytes)]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool trim_and_extract_ips(std::vector<uint8_t>& packet, IpAddr& src_ip, IpAddr& dst_ip) {
+    if (packet.size() < 20) return false;
+    uint8_t ver = packet[0] >> 4;
+    if (ver == 4) {
+        size_t ihl = static_cast<size_t>(packet[0] & 0x0Fu) * 4;
+        uint16_t tot = static_cast<uint16_t>((uint16_t(packet[2]) << 8) | packet[3]);
+        if (ihl < 20 || tot < ihl || tot > packet.size()) return false;
+        packet.resize(tot);
+        src_ip.family = 4;
+        src_ip.bytes.fill(0);
+        dst_ip.family = 4;
+        dst_ip.bytes.fill(0);
+        std::memcpy(src_ip.bytes.data(), packet.data() + 12, 4);
+        std::memcpy(dst_ip.bytes.data(), packet.data() + 16, 4);
+        return true;
+    }
+    if (ver == 6) {
+        if (packet.size() < 40) return false;
+        uint16_t pay = static_cast<uint16_t>((uint16_t(packet[4]) << 8) | packet[5]);
+        size_t tot = 40 + static_cast<size_t>(pay);
+        if (tot > packet.size()) return false;
+        packet.resize(tot);
+        src_ip.family = 6;
+        dst_ip.family = 6;
+        std::memcpy(src_ip.bytes.data(), packet.data() + 8, 16);
+        std::memcpy(dst_ip.bytes.data(), packet.data() + 24, 16);
+        return true;
+    }
+    return false;
+}
+
+std::vector<uint8_t> build_udp_ip_packet(const IpAddr& src_ip, uint16_t src_port,
+                                         const IpAddr& dst_ip, uint16_t dst_port,
+                                         const uint8_t* payload, size_t payload_len,
+                                         uint16_t ip_id) {
+    size_t udp_len = 8 + payload_len;
+    std::vector<uint8_t> udp(udp_len, 0);
+    udp[0] = static_cast<uint8_t>((src_port >> 8) & 0xFFu);
+    udp[1] = static_cast<uint8_t>(src_port & 0xFFu);
+    udp[2] = static_cast<uint8_t>((dst_port >> 8) & 0xFFu);
+    udp[3] = static_cast<uint8_t>(dst_port & 0xFFu);
+    udp[4] = static_cast<uint8_t>((udp_len >> 8) & 0xFFu);
+    udp[5] = static_cast<uint8_t>(udp_len & 0xFFu);
+    if (payload_len > 0 && payload != nullptr) {
+        std::memcpy(udp.data() + 8, payload, payload_len);
+    }
+    uint16_t csum = pseudo_header_checksum(src_ip, dst_ip, kProtoUdp,
+                                           udp.data(), udp.size());
+    if (csum == 0) csum = 0xFFFFu;
+    udp[6] = static_cast<uint8_t>((csum >> 8) & 0xFFu);
+    udp[7] = static_cast<uint8_t>(csum & 0xFFu);
+    return wrap_ip_header(src_ip, dst_ip, kProtoUdp, udp.data(), udp.size(), ip_id);
+}
+
+// --------------------------------------------------------------- UdpFlow ---
+
+class UserSpaceStack::UdpFlow {
+public:
+    UdpFlow(UserSpaceStack& owner, FlowTuple tuple)
+        : owner_(owner), tuple_(tuple),
+          last_active_(std::chrono::steady_clock::now()) {}
+
+    void enqueue(std::vector<uint8_t> datagram) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_) return;
+            if (rx_queue_.size() < 512) {
+                rx_queue_.push_back(std::move(datagram));
+            }
+            last_active_ = std::chrono::steady_clock::now();
+        }
+        cv_.notify_one();
+    }
+
+    size_t read(uint8_t* buffer, size_t capacity) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        bool ready = cv_.wait_for(lock, std::chrono::seconds(kUdpIdleSeconds), [&] {
+            return !rx_queue_.empty() || closed_;
+        });
+        if (!rx_queue_.empty()) {
+            auto& front = rx_queue_.front();
+            size_t n = std::min(capacity, front.size());
+            if (n > 0 && buffer != nullptr) {
+                std::memcpy(buffer, front.data(), n);
+            }
+            rx_queue_.pop_front();
+            last_active_ = std::chrono::steady_clock::now();
+            return n;
+        }
+        if (!ready) {
+            // Idle timeout: mark closed so next packet creates a fresh Handoff.
+            closed_ = true;
+            return 0;
+        }
+        if (aborted_) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        return 0;
+    }
+
+    size_t write(const uint8_t* data, size_t length) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_) throw OpenError(OpenError::Kind::Transport);
+            last_active_ = std::chrono::steady_clock::now();
+        }
+        size_t ip_overhead = (tuple_.dst_ip.is_v4() ? 20 : 40) + 8;
+        size_t max_payload = owner_.mtu() > ip_overhead ? (owner_.mtu() - ip_overhead) : 1200;
+        if (length > max_payload) {
+            // Oversized UDP datagram beyond tunnel MTU: drop silently per wireguard/openvpn spec.
+            return length;
+        }
+        uint16_t ip_id = owner_.next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+        auto pkt = build_udp_ip_packet(tuple_.dst_ip, tuple_.dst_port,
+                                       tuple_.src_ip, tuple_.src_port,
+                                       data, length, ip_id);
+        owner_.send_fn_(tuple_.peer_id, std::move(pkt));
+        return length;
+    }
+
+    void close(bool abort_flag) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+            if (abort_flag) {
+                aborted_ = true;
+                rx_queue_.clear();
+            }
+        }
+        cv_.notify_all();
+    }
+
+    bool should_prune(std::chrono::steady_clock::time_point now) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) return true;
+        if (now - last_active_ > std::chrono::seconds(kUdpIdleSeconds + 5)) {
+            closed_ = true;
+            cv_.notify_all();
+            return true;
+        }
+        return false;
+    }
+
+private:
+    UserSpaceStack& owner_;
+    FlowTuple tuple_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::vector<uint8_t>> rx_queue_;
+    std::chrono::steady_clock::time_point last_active_;
+    bool closed_{false};
+    bool aborted_{false};
+};
+
+class UserSpaceStack::UdpFlowStream : public TunnelStream {
+public:
+    UdpFlowStream(std::shared_ptr<UdpFlow> flow, bool close_on_destroy)
+        : flow_(std::move(flow)), close_on_destroy_(close_on_destroy) {}
+
+    ~UdpFlowStream() override {
+        if (close_on_destroy_) flow_->close(false);
+    }
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        return flow_->read(buffer, capacity);
+    }
+    size_t write(const uint8_t* data, size_t length) override {
+        return flow_->write(data, length);
+    }
+    void report_connect(bool ok) override {
+        if (!ok) flow_->close(true);
+    }
+    void finish_downlink() override {
+        flow_->close(false);
+    }
+    void abort() override {
+        flow_->close(true);
+    }
+
+private:
+    std::shared_ptr<UdpFlow> flow_;
+    bool close_on_destroy_{false};
+};
+
+// --------------------------------------------------------------- TcpConn ---
+
+class UserSpaceStack::TcpConn {
+public:
+    enum class State {
+        SynReceivedConnecting,
+        SynReceived,
+        SynSent,
+        Established,
+        CloseWait,
+        FinWait,
+        LastAck,
+        TimeWait,
+        Closed,
+    };
+
+    struct TxSeg {
+        uint32_t seq{0};
+        uint8_t flags{0};
+        std::vector<uint8_t> payload;
+        std::chrono::steady_clock::time_point sent_at{};
+        uint32_t rto_ms{200};
+        int retries{0};
+
+        size_t seq_len() const {
+            return payload.size() + ((flags & kTcpFin) ? 1u : 0u);
+        }
+    };
+
+    struct OooSeg {
+        uint32_t seq{0};
+        std::vector<uint8_t> payload;
+        bool has_fin{false};
+    };
+
+    // Server-side constructor (from incoming SYN).
+    static std::shared_ptr<TcpConn> create_server(UserSpaceStack& owner,
+                                                  const FlowTuple& tuple,
+                                                  const ParsedTcpSegment& syn) {
+        auto conn = std::shared_ptr<TcpConn>(new TcpConn(owner, tuple));
+        size_t ip_hdr = tuple.dst_ip.is_v4() ? 20 : 40;
+        uint16_t max_mss = static_cast<uint16_t>(
+            owner.mtu() > (ip_hdr + 20) ? (owner.mtu() - ip_hdr - 20) : 1200);
+        conn->local_mss_ = max_mss;
+        conn->peer_mss_ = syn.mss.has_value()
+                              ? std::clamp<uint16_t>(*syn.mss, 536, max_mss)
+                              : max_mss;
+        if (syn.ws_shift.has_value()) {
+            conn->use_ws_ = true;
+            conn->snd_ws_ = *syn.ws_shift;
+            conn->rcv_ws_ = 2;
+        }
+        conn->irs_ = syn.seq;
+        conn->rcv_nxt_ = syn.seq + 1;
+        conn->iss_ = random_u32();
+        conn->snd_una_ = conn->iss_;
+        conn->snd_nxt_ = conn->iss_ + 1;
+        conn->peer_wnd_ = std::max<uint32_t>(syn.window, conn->peer_mss_);
+        conn->state_ = State::SynReceivedConnecting;
+        return conn;
+    }
+
+    // Client-side constructor (make_wg_landing active open).
+    static std::shared_ptr<TcpConn> create_client(UserSpaceStack& owner,
+                                                  const FlowTuple& tuple,
+                                                  std::vector<uint8_t>& out_syn_pkt) {
+        auto conn = std::shared_ptr<TcpConn>(new TcpConn(owner, tuple));
+        size_t ip_hdr = tuple.dst_ip.is_v4() ? 20 : 40;
+        uint16_t max_mss = static_cast<uint16_t>(
+            owner.mtu() > (ip_hdr + 20) ? (owner.mtu() - ip_hdr - 20) : 1200);
+        conn->local_mss_ = max_mss;
+        conn->peer_mss_ = max_mss;
+        conn->use_ws_ = true;
+        conn->rcv_ws_ = 2;
+        conn->snd_ws_ = 0;
+        conn->iss_ = random_u32();
+        conn->snd_una_ = conn->iss_;
+        conn->snd_nxt_ = conn->iss_ + 1;
+        conn->state_ = State::SynSent;
+        conn->syn_sent_at_ = std::chrono::steady_clock::now();
+        conn->syn_rto_ms_ = 250;
+        conn->syn_retries_ = 0;
+        out_syn_pkt = conn->build_syn_packet_locked(false);
+        return conn;
+    }
+
+    bool wait_client_connected(int timeout_ms) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        connect_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+            return state_ == State::Established || state_ == State::CloseWait ||
+                   state_ == State::Closed || aborted_;
+        });
+        if (state_ == State::Established || state_ == State::CloseWait) {
+            return !aborted_;
+        }
+        state_ = State::Closed;
+        aborted_ = true;
+        closed_at_ = std::chrono::steady_clock::now();
+        return false;
+    }
+
+    void report_connect(bool ok) {
+        std::vector<uint8_t> pkt;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (aborted_ || state_ == State::Closed) return;
+            if (ok) {
+                if (state_ == State::SynReceivedConnecting) {
+                    state_ = State::SynReceived;
+                    syn_sent_at_ = std::chrono::steady_clock::now();
+                    syn_rto_ms_ = 250;
+                    syn_retries_ = 0;
+                    pkt = build_syn_packet_locked(true);
+                }
+            } else {
+                uint32_t rst_seq = (state_ == State::SynReceivedConnecting) ? 0 : snd_nxt_;
+                pkt = build_ctrl_packet_locked(rst_seq, rcv_nxt_, kTcpRst | kTcpAck);
+                mark_aborted_locked();
+            }
+        }
+        if (!pkt.empty()) {
+            owner_.send_fn_(tuple_.peer_id, std::move(pkt));
+        }
+    }
+
+    void on_segment(const ParsedTcpSegment& seg,
+                    std::vector<std::vector<uint8_t>>& out_pkts) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_active_ = std::chrono::steady_clock::now();
+        if (state_ == State::Closed) return;
+
+        // 1. Handle SYN_SENT (Client Landing mode).
+        if (state_ == State::SynSent) {
+            if (seg.flags & kTcpRst) {
+                if (!(seg.flags & kTcpAck) || seg.ack == snd_nxt_) {
+                    mark_aborted_locked();
+                }
+                return;
+            }
+            if ((seg.flags & (kTcpSyn | kTcpAck)) == (kTcpSyn | kTcpAck) &&
+                seg.ack == snd_nxt_) {
+                irs_ = seg.seq;
+                rcv_nxt_ = seg.seq + 1;
+                snd_una_ = seg.ack;
+                if (seg.mss.has_value()) {
+                    peer_mss_ = std::clamp<uint16_t>(*seg.mss, 536, local_mss_);
+                }
+                if (seg.ws_shift.has_value()) {
+                    snd_ws_ = *seg.ws_shift;
+                } else {
+                    // Per RFC 7323 §2.2: both sides must send WS in SYN to enable scaling.
+                    use_ws_ = false;
+                    snd_ws_ = 0;
+                    rcv_ws_ = 0;
+                }
+                peer_wnd_ = std::max<uint32_t>(seg.window, peer_mss_);
+                state_ = State::Established;
+                out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck));
+                connect_cv_.notify_all();
+                write_cv_.notify_all();
+            }
+            return;
+        }
+
+        // 2. Retransmitted SYN while server is still connecting or waiting for ACK.
+        if ((seg.flags & kTcpSyn) && !(seg.flags & kTcpAck) && !(seg.flags & kTcpRst)) {
+            if (seg.seq == irs_ && state_ == State::SynReceived) {
+                out_pkts.push_back(build_syn_packet_locked(true));
+            }
+            return;
+        }
+
+        // 3. Handle RST.
+        if (seg.flags & kTcpRst) {
+            uint32_t wnd = static_cast<uint32_t>(available_rcv_window_locked());
+            if (seq_ge(seg.seq, rcv_nxt_ - 1) && seq_le(seg.seq, rcv_nxt_ + wnd + 1)) {
+                mark_aborted_locked();
+            }
+            return;
+        }
+
+        if (!(seg.flags & kTcpAck)) return;
+
+        // 4. Transition SYN_RECEIVED -> ESTABLISHED on valid ACK.
+        if (state_ == State::SynReceived) {
+            if (seq_gt(seg.ack, iss_) && seq_le(seg.ack, snd_nxt_)) {
+                snd_una_ = seg.ack;
+                state_ = State::Established;
+                connect_cv_.notify_all();
+                write_cv_.notify_all();
+            } else {
+                out_pkts.push_back(build_ctrl_packet_locked(seg.ack, 0, kTcpRst));
+                return;
+            }
+        }
+
+        // 5. Process ACK & peer receive window update.
+        peer_wnd_ = static_cast<uint32_t>(seg.window) << snd_ws_;
+        if (seq_gt(seg.ack, snd_una_) && seq_le(seg.ack, snd_nxt_)) {
+            snd_una_ = seg.ack;
+            while (!tx_unacked_.empty()) {
+                auto& front = tx_unacked_.front();
+                uint32_t end_seq = front.seq + static_cast<uint32_t>(front.seq_len());
+                if (seq_le(end_seq, snd_una_)) {
+                    if (in_flight_bytes_ >= front.payload.size()) {
+                        in_flight_bytes_ -= front.payload.size();
+                    } else {
+                        in_flight_bytes_ = 0;
+                    }
+                    tx_unacked_.pop_front();
+                } else if (seq_gt(snd_una_, front.seq) && !front.payload.empty()) {
+                    size_t acked = static_cast<size_t>(snd_una_ - front.seq);
+                    if (acked < front.payload.size()) {
+                        front.payload.erase(front.payload.begin(),
+                                            front.payload.begin() + static_cast<ptrdiff_t>(acked));
+                        front.seq = snd_una_;
+                        in_flight_bytes_ =
+                            (in_flight_bytes_ >= acked) ? (in_flight_bytes_ - acked) : 0;
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+            write_cv_.notify_all();
+        } else if (seq_gt(seg.ack, snd_nxt_)) {
+            // Ack for unsent data: reply with current ACK per RFC 9293.
+            out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck));
+            return;
+        } else if (peer_wnd_ > 0) {
+            // Window opened up on duplicate ACK.
+            write_cv_.notify_all();
+        }
+
+        // Check if our FIN was just acknowledged.
+        if (fin_queued_ && tx_unacked_.empty()) {
+            if (state_ == State::LastAck || (state_ == State::FinWait && peer_eof_)) {
+                state_ = State::TimeWait;
+                closed_at_ = std::chrono::steady_clock::now();
+            }
+        }
+
+        // 6. Process payload bytes and/or FIN.
+        bool has_fin = (seg.flags & kTcpFin) != 0;
+        if (seg.payload_len == 0 && !has_fin) {
+            return;
+        }
+        if (peer_eof_) {
+            // Already received FIN; re-ACK in case previous ACK was lost.
+            out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck));
+            return;
+        }
+
+        uint32_t seg_seq = seg.seq;
+        const uint8_t* pay = seg.payload;
+        size_t pay_len = seg.payload_len;
+
+        // Trim any bytes already before `rcv_nxt_`.
+        if (seq_lt(seg_seq, rcv_nxt_)) {
+            uint32_t overlap = rcv_nxt_ - seg_seq;
+            if (overlap >= pay_len) {
+                if (has_fin && seg_seq + static_cast<uint32_t>(pay_len) == rcv_nxt_) {
+                    pay_len = 0;
+                    seg_seq = rcv_nxt_;
+                } else {
+                    // Pure duplicate segment: immediately ACK current `rcv_nxt_`.
+                    out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck));
+                    return;
+                }
+            } else {
+                pay += overlap;
+                pay_len -= overlap;
+                seg_seq = rcv_nxt_;
+            }
+        }
+
+        size_t avail_wnd = available_rcv_window_locked();
+        if (seg_seq == rcv_nxt_) {
+            size_t accept_len = std::min(pay_len, avail_wnd);
+            if (accept_len < pay_len) {
+                // Truncated by receive window: cannot accept trailing FIN yet.
+                has_fin = false;
+            }
+            if (accept_len > 0) {
+                rcv_buf_.insert(rcv_buf_.end(), pay, pay + accept_len);
+                rcv_nxt_ += static_cast<uint32_t>(accept_len);
+            }
+            if (has_fin) {
+                accept_peer_fin_locked();
+            } else {
+                drain_ooo_locked();
+            }
+            out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck));
+            read_cv_.notify_all();
+        } else if (seq_gt(seg_seq, rcv_nxt_)) {
+            uint32_t distance = seg_seq - rcv_nxt_;
+            if (distance < avail_wnd && ooo_segs_.size() < kMaxOooSegments) {
+                size_t keep = std::min(pay_len, avail_wnd - distance);
+                bool keep_fin = has_fin && (keep == pay_len);
+                bool dup = false;
+                for (const auto& existing : ooo_segs_) {
+                    if (existing.seq == seg_seq && existing.payload.size() >= keep) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && (keep > 0 || keep_fin)) {
+                    OooSeg ooo;
+                    ooo.seq = seg_seq;
+                    ooo.payload.assign(pay, pay + keep);
+                    ooo.has_fin = keep_fin;
+                    ooo_segs_.push_back(std::move(ooo));
+                }
+            }
+            // Send duplicate ACK so sender knows `rcv_nxt_`.
+            out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck));
+        }
+    }
+
+    size_t read(uint8_t* buffer, size_t capacity) {
+        std::vector<uint8_t> early_syn_ack;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ == State::SynReceivedConnecting && !aborted_) {
+                // Outbound sniffing reads before report_connect(true): complete
+                // the 3-way handshake now so the client sends its first payload.
+                state_ = State::SynReceived;
+                syn_sent_at_ = std::chrono::steady_clock::now();
+                syn_rto_ms_ = 250;
+                syn_retries_ = 0;
+                early_syn_ack = build_syn_packet_locked(true);
+            }
+        }
+        if (!early_syn_ack.empty()) {
+            owner_.send_fn_(tuple_.peer_id, std::move(early_syn_ack));
+        }
+
+        std::vector<uint8_t> wnd_update_ack;
+        size_t n = 0;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            read_cv_.wait(lock, [&] {
+                return unread_bytes_locked() > 0 || peer_eof_ || aborted_ ||
+                       state_ == State::Closed;
+            });
+            size_t unread = unread_bytes_locked();
+            if (unread > 0) {
+                size_t prev_wnd = available_rcv_window_locked();
+                n = std::min(capacity, unread);
+                if (n > 0 && buffer != nullptr) {
+                    std::memcpy(buffer, rcv_buf_.data() + rcv_offset_, n);
+                }
+                rcv_offset_ += n;
+                if (rcv_offset_ == rcv_buf_.size()) {
+                    rcv_buf_.clear();
+                    rcv_offset_ = 0;
+                } else if (rcv_offset_ >= 32768) {
+                    rcv_buf_.erase(rcv_buf_.begin(),
+                                   rcv_buf_.begin() + static_cast<ptrdiff_t>(rcv_offset_));
+                    rcv_offset_ = 0;
+                }
+                size_t new_wnd = available_rcv_window_locked();
+                if (prev_wnd < static_cast<size_t>(2 * local_mss_) &&
+                    new_wnd >= static_cast<size_t>(2 * local_mss_) &&
+                    !aborted_ && state_ != State::Closed) {
+                    wnd_update_ack = build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck);
+                }
+            } else if (aborted_ || state_ == State::Closed) {
+                throw OpenError(OpenError::Kind::Transport);
+            } else {
+                return 0;  // Clean TCP EOF
+            }
+        }
+        if (!wnd_update_ack.empty()) {
+            owner_.send_fn_(tuple_.peer_id, std::move(wnd_update_ack));
+        }
+        return n;
+    }
+
+    size_t write(const uint8_t* data, size_t length) {
+        if (length == 0) return 0;
+        size_t sent = 0;
+        while (sent < length) {
+            std::vector<std::vector<uint8_t>> batch;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                write_cv_.wait(lock, [&] {
+                    if (aborted_ || fin_queued_ || state_ == State::Closed) return true;
+                    if (state_ != State::Established && state_ != State::CloseWait) return false;
+                    return in_flight_bytes_ < send_budget_locked();
+                });
+                if (aborted_ || fin_queued_ || state_ == State::Closed) {
+                    throw OpenError(OpenError::Kind::Transport);
+                }
+
+                auto now = std::chrono::steady_clock::now();
+                last_active_ = now;
+                while (sent < length && in_flight_bytes_ < send_budget_locked()) {
+                    size_t budget = send_budget_locked() - in_flight_bytes_;
+                    size_t chunk = std::min({length - sent,
+                                             static_cast<size_t>(peer_mss_),
+                                             budget});
+                    if (chunk == 0) break;
+
+                    TxSeg seg;
+                    seg.seq = snd_nxt_;
+                    seg.flags = kTcpPsh | kTcpAck;
+                    seg.payload.assign(data + sent, data + sent + chunk);
+                    seg.sent_at = now;
+                    seg.rto_ms = 200;
+                    seg.retries = 0;
+
+                    snd_nxt_ += static_cast<uint32_t>(chunk);
+                    in_flight_bytes_ += chunk;
+                    sent += chunk;
+
+                    batch.push_back(build_data_packet_locked(seg));
+                    tx_unacked_.push_back(std::move(seg));
+                }
+            }
+            for (auto& pkt : batch) {
+                owner_.send_fn_(tuple_.peer_id, std::move(pkt));
+            }
+        }
+        return length;
+    }
+
+    void finish_downlink() {
+        std::vector<uint8_t> fin_pkt;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (aborted_ || fin_queued_ || state_ == State::Closed) return;
+            if (state_ != State::Established && state_ != State::CloseWait) {
+                mark_aborted_locked();
+                return;
+            }
+            fin_queued_ = true;
+            auto now = std::chrono::steady_clock::now();
+            TxSeg fin_seg;
+            fin_seg.seq = snd_nxt_;
+            fin_seg.flags = kTcpFin | kTcpAck;
+            fin_seg.sent_at = now;
+            fin_seg.rto_ms = 200;
+            fin_seg.retries = 0;
+            snd_nxt_ += 1;
+
+            fin_pkt = build_data_packet_locked(fin_seg);
+            tx_unacked_.push_back(std::move(fin_seg));
+
+            if (state_ == State::CloseWait) {
+                state_ = State::LastAck;
+            } else {
+                state_ = State::FinWait;
+            }
+            write_cv_.notify_all();
+        }
+        if (!fin_pkt.empty()) {
+            owner_.send_fn_(tuple_.peer_id, std::move(fin_pkt));
+        }
+    }
+
+    void abort(bool send_rst) {
+        std::vector<uint8_t> rst_pkt;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ == State::Closed) return;
+            if (send_rst && state_ != State::SynReceivedConnecting && state_ != State::TimeWait) {
+                rst_pkt = build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpRst | kTcpAck);
+            }
+            mark_aborted_locked();
+        }
+        if (!rst_pkt.empty()) {
+            owner_.send_fn_(tuple_.peer_id, std::move(rst_pkt));
+        }
+    }
+
+    // Returns true if this connection should be removed from the stack table.
+    bool on_tick(std::chrono::steady_clock::time_point now,
+                 std::vector<std::vector<uint8_t>>& out_pkts) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ == State::Closed) {
+            return true;
+        }
+        if (state_ == State::TimeWait) {
+            return (now - closed_at_) >= std::chrono::milliseconds(500);
+        }
+        if (now - last_active_ > std::chrono::seconds(300)) {
+            mark_aborted_locked();
+            return true;
+        }
+
+        // Retransmit SYN or SYN|ACK if unacknowledged.
+        if (state_ == State::SynReceived || state_ == State::SynSent) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               now - syn_sent_at_)
+                               .count();
+            if (elapsed >= syn_rto_ms_) {
+                if (syn_retries_ >= kMaxTcpRetries) {
+                    mark_aborted_locked();
+                    return true;
+                }
+                ++syn_retries_;
+                syn_rto_ms_ = std::min<uint32_t>(syn_rto_ms_ * 2, 3000);
+                syn_sent_at_ = now;
+                out_pkts.push_back(build_syn_packet_locked(state_ == State::SynReceived));
+            }
+            return false;
+        }
+
+        // Retransmit unacknowledged data / FIN segments.
+        size_t resent = 0;
+        for (auto& seg : tx_unacked_) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               now - seg.sent_at)
+                               .count();
+            if (elapsed >= seg.rto_ms) {
+                if (seg.retries >= kMaxTcpRetries) {
+                    mark_aborted_locked();
+                    return true;
+                }
+                ++seg.retries;
+                seg.rto_ms = std::min<uint32_t>(seg.rto_ms * 2, 3200);
+                seg.sent_at = now;
+                out_pkts.push_back(build_data_packet_locked(seg));
+                if (++resent >= 8) break;
+            }
+        }
+        return false;
+    }
+
+private:
+    TcpConn(UserSpaceStack& owner, FlowTuple tuple)
+        : owner_(owner), tuple_(tuple),
+          last_active_(std::chrono::steady_clock::now()) {}
+
+    size_t unread_bytes_locked() const {
+        return rcv_buf_.size() >= rcv_offset_ ? (rcv_buf_.size() - rcv_offset_) : 0;
+    }
+
+    size_t available_rcv_window_locked() const {
+        size_t used = unread_bytes_locked();
+        return used < kMaxRcvBuffer ? (kMaxRcvBuffer - used) : 0;
+    }
+
+    uint16_t scaled_rcv_window_locked() const {
+        size_t avail = available_rcv_window_locked();
+        size_t scaled = avail >> rcv_ws_;
+        return static_cast<uint16_t>(std::min<size_t>(scaled, 65535));
+    }
+
+    size_t send_budget_locked() const {
+        // Always permit at least 1 byte (zero-window probe) or peer_wnd_ up to kMaxSndBuffer.
+        size_t wnd = peer_wnd_ > 0 ? static_cast<size_t>(peer_wnd_) : 1u;
+        return std::min<size_t>(kMaxSndBuffer, wnd);
+    }
+
+    void accept_peer_fin_locked() {
+        if (peer_eof_) return;
+        peer_eof_ = true;
+        rcv_nxt_ += 1;
+        ooo_segs_.clear();
+        if (state_ == State::Established) {
+            state_ = State::CloseWait;
+        } else if (state_ == State::FinWait) {
+            if (tx_unacked_.empty()) {
+                state_ = State::TimeWait;
+                closed_at_ = std::chrono::steady_clock::now();
+            } else {
+                state_ = State::LastAck;
+            }
+        }
+    }
+
+    void drain_ooo_locked() {
+        bool progress = true;
+        while (progress && !peer_eof_ && !ooo_segs_.empty()) {
+            progress = false;
+            for (auto it = ooo_segs_.begin(); it != ooo_segs_.end(); ++it) {
+                if (seq_le(it->seq, rcv_nxt_)) {
+                    uint32_t overlap = rcv_nxt_ - it->seq;
+                    if (overlap < it->payload.size()) {
+                        size_t rem = it->payload.size() - overlap;
+                        rcv_buf_.insert(rcv_buf_.end(),
+                                        it->payload.begin() + static_cast<ptrdiff_t>(overlap),
+                                        it->payload.end());
+                        rcv_nxt_ += static_cast<uint32_t>(rem);
+                    }
+                    bool fin = it->has_fin &&
+                               (it->seq + static_cast<uint32_t>(it->payload.size()) == rcv_nxt_);
+                    ooo_segs_.erase(it);
+                    if (fin) {
+                        accept_peer_fin_locked();
+                    }
+                    progress = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    void mark_aborted_locked() {
+        aborted_ = true;
+        state_ = State::Closed;
+        closed_at_ = std::chrono::steady_clock::now();
+        tx_unacked_.clear();
+        ooo_segs_.clear();
+        in_flight_bytes_ = 0;
+        connect_cv_.notify_all();
+        read_cv_.notify_all();
+        write_cv_.notify_all();
+    }
+
+    std::vector<uint8_t> build_syn_packet_locked(bool is_ack) {
+        // Note per RFC 7323 §2.2: SYN / SYN-ACK window field is never scaled.
+        uint16_t syn_wnd = static_cast<uint16_t>(
+            std::min<size_t>(available_rcv_window_locked(), 65535));
+        std::vector<uint8_t> opts = {
+            2, 4,
+            static_cast<uint8_t>((local_mss_ >> 8) & 0xFFu),
+            static_cast<uint8_t>(local_mss_ & 0xFFu),
+        };
+        if (use_ws_) {
+            opts.push_back(1);  // NOP
+            opts.push_back(3);  // Window Scale
+            opts.push_back(3);
+            opts.push_back(rcv_ws_);
+        }
+        uint16_t ip_id = owner_.next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+        uint8_t flags = is_ack ? (kTcpSyn | kTcpAck) : kTcpSyn;
+        uint32_t ack = is_ack ? rcv_nxt_ : 0;
+        return build_tcp_ip_packet(tuple_.dst_ip, tuple_.dst_port,
+                                   tuple_.src_ip, tuple_.src_port,
+                                   iss_, ack, flags, syn_wnd,
+                                   opts, nullptr, 0, ip_id);
+    }
+
+    std::vector<uint8_t> build_ctrl_packet_locked(uint32_t seq, uint32_t ack, uint8_t flags) {
+        uint16_t wnd = (flags & kTcpRst) ? 0 : scaled_rcv_window_locked();
+        uint16_t ip_id = owner_.next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+        return build_tcp_ip_packet(tuple_.dst_ip, tuple_.dst_port,
+                                   tuple_.src_ip, tuple_.src_port,
+                                   seq, ack, flags, wnd,
+                                   {}, nullptr, 0, ip_id);
+    }
+
+    std::vector<uint8_t> build_data_packet_locked(const TxSeg& seg) {
+        uint16_t wnd = scaled_rcv_window_locked();
+        uint16_t ip_id = owner_.next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+        return build_tcp_ip_packet(tuple_.dst_ip, tuple_.dst_port,
+                                   tuple_.src_ip, tuple_.src_port,
+                                   seg.seq, rcv_nxt_, seg.flags, wnd,
+                                   {}, seg.payload.data(), seg.payload.size(), ip_id);
+    }
+
+    UserSpaceStack& owner_;
+    FlowTuple tuple_;
+
+    std::mutex mutex_;
+    std::condition_variable connect_cv_;
+    std::condition_variable read_cv_;
+    std::condition_variable write_cv_;
+
+    State state_{State::Closed};
+    uint16_t local_mss_{1380};
+    uint16_t peer_mss_{1380};
+    bool use_ws_{false};
+    uint8_t rcv_ws_{0};
+    uint8_t snd_ws_{0};
+
+    uint32_t iss_{0};
+    uint32_t irs_{0};
+    uint32_t snd_una_{0};
+    uint32_t snd_nxt_{0};
+    uint32_t rcv_nxt_{0};
+    uint32_t peer_wnd_{65535};
+
+    std::chrono::steady_clock::time_point syn_sent_at_{};
+    uint32_t syn_rto_ms_{250};
+    int syn_retries_{0};
+
+    std::vector<uint8_t> rcv_buf_;
+    size_t rcv_offset_{0};
+    std::vector<OooSeg> ooo_segs_;
+    std::deque<TxSeg> tx_unacked_;
+    size_t in_flight_bytes_{0};
+
+    bool peer_eof_{false};
+    bool fin_queued_{false};
+    bool aborted_{false};
+    std::chrono::steady_clock::time_point last_active_{};
+    std::chrono::steady_clock::time_point closed_at_{};
+};
+
+class UserSpaceStack::TcpFlowStream : public TunnelStream {
+public:
+    TcpFlowStream(std::shared_ptr<TcpConn> conn, bool finish_on_destroy)
+        : conn_(std::move(conn)), finish_on_destroy_(finish_on_destroy) {}
+
+    ~TcpFlowStream() override {
+        if (finish_on_destroy_) {
+            conn_->finish_downlink();
+        }
+    }
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        return conn_->read(buffer, capacity);
+    }
+    size_t write(const uint8_t* data, size_t length) override {
+        return conn_->write(data, length);
+    }
+    void report_connect(bool ok) override {
+        conn_->report_connect(ok);
+    }
+    void finish_downlink() override {
+        conn_->finish_downlink();
+    }
+    void abort() override {
+        conn_->abort(true);
+    }
+
+private:
+    std::shared_ptr<TcpConn> conn_;
+    bool finish_on_destroy_{false};
+};
+
+// --------------------------------------------------------- UserSpaceStack ---
+
+UserSpaceStack::UserSpaceStack(uint16_t mtu, SendPacketFn send_fn, NewFlowFn new_flow_fn)
+    : mtu_(mtu), send_fn_(std::move(send_fn)), new_flow_fn_(std::move(new_flow_fn)) {}
+
+UserSpaceStack::~UserSpaceStack() {
+    close_all();
+}
+
+void UserSpaceStack::receive_ip_packet(uint64_t peer_id, const uint8_t* data, size_t len) {
+    if (closed_.load(std::memory_order_relaxed)) return;
+    auto ip = parse_ip_packet(data, len);
+    if (!ip.has_value()) return;
+
+    if (ip->proto == kProtoIcmpV4 || ip->proto == kProtoIcmpV6) {
+        handle_icmp(peer_id, ip->src, ip->dst, ip->proto, ip->l4, ip->l4_len);
+    } else if (ip->proto == kProtoUdp) {
+        handle_udp(peer_id, ip->src, ip->dst, ip->l4, ip->l4_len);
+    } else if (ip->proto == kProtoTcp) {
+        handle_tcp(peer_id, ip->src, ip->dst, ip->l4, ip->l4_len);
+    }
+}
+
+void UserSpaceStack::handle_icmp(uint64_t peer_id, const IpAddr& src_ip,
+                                 const IpAddr& dst_ip, uint8_t proto,
+                                 const uint8_t* l4, size_t l4_len) {
+    if (l4 == nullptr || l4_len < 8) return;
+    if (proto == kProtoIcmpV4 && src_ip.is_v4()) {
+        // ICMPv4 Echo Request: type 8, code 0.
+        if (l4[0] != 8 || l4[1] != 0) return;
+        if (fold_and_complement(ones_complement_add(l4, l4_len)) != 0) return;
+        std::vector<uint8_t> reply(l4, l4 + l4_len);
+        reply[0] = 0;  // Echo Reply
+        reply[2] = 0;
+        reply[3] = 0;
+        uint16_t csum = fold_and_complement(ones_complement_add(reply.data(), reply.size()));
+        reply[2] = static_cast<uint8_t>((csum >> 8) & 0xFFu);
+        reply[3] = static_cast<uint8_t>(csum & 0xFFu);
+        uint16_t ip_id = next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+        send_fn_(peer_id, wrap_ip_header(dst_ip, src_ip, kProtoIcmpV4,
+                                         reply.data(), reply.size(), ip_id));
+    } else if (proto == kProtoIcmpV6 && src_ip.is_v6()) {
+        // ICMPv6 Echo Request: type 128, code 0.
+        if (l4[0] != 128 || l4[1] != 0) return;
+        if (pseudo_header_checksum(src_ip, dst_ip, kProtoIcmpV6, l4, l4_len) != 0) return;
+        std::vector<uint8_t> reply(l4, l4 + l4_len);
+        reply[0] = 129;  // ICMPv6 Echo Reply
+        reply[2] = 0;
+        reply[3] = 0;
+        uint16_t csum = pseudo_header_checksum(dst_ip, src_ip, kProtoIcmpV6,
+                                               reply.data(), reply.size());
+        reply[2] = static_cast<uint8_t>((csum >> 8) & 0xFFu);
+        reply[3] = static_cast<uint8_t>(csum & 0xFFu);
+        uint16_t ip_id = next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+        send_fn_(peer_id, wrap_ip_header(dst_ip, src_ip, kProtoIcmpV6,
+                                         reply.data(), reply.size(), ip_id));
+    }
+}
+
+void UserSpaceStack::handle_udp(uint64_t peer_id, const IpAddr& src_ip,
+                                const IpAddr& dst_ip, const uint8_t* l4,
+                                size_t l4_len) {
+    if (l4 == nullptr || l4_len < 8) return;
+    uint16_t src_port = static_cast<uint16_t>((uint16_t(l4[0]) << 8) | l4[1]);
+    uint16_t dst_port = static_cast<uint16_t>((uint16_t(l4[2]) << 8) | l4[3]);
+    uint16_t udp_len = static_cast<uint16_t>((uint16_t(l4[4]) << 8) | l4[5]);
+    uint16_t udp_csum = static_cast<uint16_t>((uint16_t(l4[6]) << 8) | l4[7]);
+    if (src_port == 0 || dst_port == 0 || udp_len < 8 || udp_len > l4_len) return;
+
+    if (src_ip.is_v6()) {
+        // RFC 8200 §8.1: IPv6 UDP checksum 0 is invalid.
+        if (udp_csum == 0) return;
+        if (pseudo_header_checksum(src_ip, dst_ip, kProtoUdp, l4, udp_len) != 0) return;
+    } else if (udp_csum != 0) {
+        if (pseudo_header_checksum(src_ip, dst_ip, kProtoUdp, l4, udp_len) != 0) return;
+    }
+
+    FlowTuple tuple{peer_id, src_ip, src_port, dst_ip, dst_port};
+    std::shared_ptr<UdpFlow> flow;
+    std::shared_ptr<TunnelStream> new_stream;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_.load(std::memory_order_relaxed)) return;
+        auto it = udp_flows_.find(tuple);
+        if (it != udp_flows_.end() && !it->second->should_prune(std::chrono::steady_clock::now())) {
+            flow = it->second;
+        } else {
+            if (!new_flow_fn_) {
+                // Client landing mode: drop unsolicited UDP datagrams.
+                return;
+            }
+            if (it != udp_flows_.end()) udp_flows_.erase(it);
+            if (udp_flows_.size() >= 2048) return;
+            flow = std::make_shared<UdpFlow>(*this, tuple);
+            udp_flows_[tuple] = flow;
+            new_stream = std::make_shared<UdpFlowStream>(flow, false);
+        }
+    }
+
+    std::vector<uint8_t> payload(l4 + 8, l4 + udp_len);
+    flow->enqueue(std::move(payload));
+
+    if (new_stream && new_flow_fn_) {
+        Destination dest{dst_ip.to_string(), dst_port, Transport::Udp};
+        new_flow_fn_(peer_id, std::move(dest), std::move(new_stream));
+    }
+}
+
+void UserSpaceStack::handle_tcp(uint64_t peer_id, const IpAddr& src_ip,
+                                const IpAddr& dst_ip, const uint8_t* l4,
+                                size_t l4_len) {
+    auto seg = parse_tcp_segment(src_ip, dst_ip, l4, l4_len);
+    if (!seg.has_value()) return;
+
+    FlowTuple tuple{peer_id, src_ip, seg->src_port, dst_ip, seg->dst_port};
+    std::shared_ptr<TcpConn> conn;
+    std::shared_ptr<TunnelStream> new_stream;
+    std::vector<uint8_t> immediate_rst;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_.load(std::memory_order_relaxed)) return;
+        auto it = tcp_conns_.find(tuple);
+        if (it != tcp_conns_.end()) {
+            conn = it->second;
+        } else if ((seg->flags & (kTcpSyn | kTcpAck | kTcpRst)) == kTcpSyn &&
+                   new_flow_fn_ != nullptr) {
+            if (tcp_conns_.size() >= 2048) return;
+            conn = TcpConn::create_server(*this, tuple, *seg);
+            tcp_conns_[tuple] = conn;
+            new_stream = std::make_shared<TcpFlowStream>(conn, false);
+        } else if (!(seg->flags & kTcpRst)) {
+            uint16_t ip_id = next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+            if (seg->flags & kTcpAck) {
+                immediate_rst = build_tcp_ip_packet(dst_ip, seg->dst_port,
+                                                    src_ip, seg->src_port,
+                                                    seg->ack, 0, kTcpRst, 0,
+                                                    {}, nullptr, 0, ip_id);
+            } else {
+                uint32_t ack = seg->seq + static_cast<uint32_t>(seg->payload_len) +
+                               ((seg->flags & kTcpSyn) ? 1u : 0u) +
+                               ((seg->flags & kTcpFin) ? 1u : 0u);
+                immediate_rst = build_tcp_ip_packet(dst_ip, seg->dst_port,
+                                                    src_ip, seg->src_port,
+                                                    0, ack, kTcpRst | kTcpAck, 0,
+                                                    {}, nullptr, 0, ip_id);
+            }
+        }
+    }
+
+    if (!immediate_rst.empty()) {
+        send_fn_(peer_id, std::move(immediate_rst));
+        return;
+    }
+
+    if (new_stream && new_flow_fn_) {
+        Destination dest{dst_ip.to_string(), seg->dst_port, Transport::Tcp};
+        new_flow_fn_(peer_id, std::move(dest), std::move(new_stream));
+        return;
+    }
+
+    if (conn) {
+        std::vector<std::vector<uint8_t>> out_pkts;
+        conn->on_segment(*seg, out_pkts);
+        for (auto& pkt : out_pkts) {
+            send_fn_(peer_id, std::move(pkt));
+        }
+    }
+}
+
+void UserSpaceStack::tick() {
+    auto now = std::chrono::steady_clock::now();
+    std::vector<std::pair<FlowTuple, std::shared_ptr<TcpConn>>> tcp_list;
+    std::vector<std::pair<FlowTuple, std::shared_ptr<UdpFlow>>> udp_list;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tcp_list.reserve(tcp_conns_.size());
+        for (const auto& kv : tcp_conns_) tcp_list.push_back(kv);
+        udp_list.reserve(udp_flows_.size());
+        for (const auto& kv : udp_flows_) udp_list.push_back(kv);
+    }
+
+    std::vector<FlowTuple> dead_tcp;
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> out_pkts;
+    for (auto& [key, conn] : tcp_list) {
+        std::vector<std::vector<uint8_t>> pkts;
+        if (conn->on_tick(now, pkts)) {
+            dead_tcp.push_back(key);
+        }
+        for (auto& p : pkts) {
+            out_pkts.emplace_back(key.peer_id, std::move(p));
+        }
+    }
+
+    std::vector<FlowTuple> dead_udp;
+    for (auto& [key, flow] : udp_list) {
+        if (flow->should_prune(now)) {
+            dead_udp.push_back(key);
+        }
+    }
+
+    if (!dead_tcp.empty() || !dead_udp.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& k : dead_tcp) {
+            auto it = tcp_conns_.find(k);
+            if (it != tcp_conns_.end()) tcp_conns_.erase(it);
+        }
+        for (const auto& k : dead_udp) {
+            auto it = udp_flows_.find(k);
+            if (it != udp_flows_.end()) udp_flows_.erase(it);
+        }
+    }
+
+    for (auto& [pid, pkt] : out_pkts) {
+        send_fn_(pid, std::move(pkt));
+    }
+}
+
+void UserSpaceStack::remove_peer(uint64_t peer_id) {
+    std::vector<std::shared_ptr<TcpConn>> tcps;
+    std::vector<std::shared_ptr<UdpFlow>> udps;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = tcp_conns_.begin(); it != tcp_conns_.end();) {
+            if (it->first.peer_id == peer_id) {
+                tcps.push_back(it->second);
+                it = tcp_conns_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = udp_flows_.begin(); it != udp_flows_.end();) {
+            if (it->first.peer_id == peer_id) {
+                udps.push_back(it->second);
+                it = udp_flows_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& c : tcps) c->abort(false);
+    for (auto& u : udps) u->close(true);
+}
+
+void UserSpaceStack::close_all() {
+    closed_.store(true, std::memory_order_relaxed);
+    std::vector<std::shared_ptr<TcpConn>> tcps;
+    std::vector<std::shared_ptr<UdpFlow>> udps;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& kv : tcp_conns_) tcps.push_back(kv.second);
+        for (auto& kv : udp_flows_) udps.push_back(kv.second);
+        tcp_conns_.clear();
+        udp_flows_.clear();
+    }
+    for (auto& c : tcps) c->abort(false);
+    for (auto& u : udps) u->close(true);
+}
+
+uint16_t UserSpaceStack::allocate_ephemeral_port_locked(const IpAddr& local_ip,
+                                                        const IpAddr& target_ip,
+                                                        uint16_t target_port,
+                                                        bool is_tcp) {
+    for (uint32_t tries = 0; tries < 32768; ++tries) {
+        uint16_t port = next_ephemeral_++;
+        if (next_ephemeral_ < 32768 || next_ephemeral_ == 65535) {
+            next_ephemeral_ = 32768;
+        }
+        FlowTuple tuple{0, target_ip, target_port, local_ip, port};
+        if (is_tcp) {
+            if (tcp_conns_.find(tuple) == tcp_conns_.end()) return port;
+        } else {
+            if (udp_flows_.find(tuple) == udp_flows_.end()) return port;
+        }
+    }
+    return 0;
+}
+
+std::shared_ptr<TunnelStream> UserSpaceStack::dial_tcp(const IpAddr& local_ip,
+                                                       const IpAddr& target_ip,
+                                                       uint16_t target_port,
+                                                       int connect_timeout_ms) {
+    if (closed_.load(std::memory_order_relaxed) ||
+        !local_ip.valid() || local_ip.family != target_ip.family || target_port == 0) {
+        return nullptr;
+    }
+
+    FlowTuple tuple{};
+    std::shared_ptr<TcpConn> conn;
+    std::vector<uint8_t> syn_pkt;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_.load(std::memory_order_relaxed)) return nullptr;
+        uint16_t local_port = allocate_ephemeral_port_locked(local_ip, target_ip,
+                                                             target_port, true);
+        if (local_port == 0) return nullptr;
+        tuple = FlowTuple{0, target_ip, target_port, local_ip, local_port};
+        conn = TcpConn::create_client(*this, tuple, syn_pkt);
+        tcp_conns_[tuple] = conn;
+    }
+
+    if (!syn_pkt.empty()) {
+        send_fn_(0, std::move(syn_pkt));
+    }
+
+    if (!conn->wait_client_connected(connect_timeout_ms)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tcp_conns_.erase(tuple);
+        return nullptr;
+    }
+    return std::make_shared<TcpFlowStream>(conn, true);
+}
+
+std::shared_ptr<TunnelStream> UserSpaceStack::open_udp(const IpAddr& local_ip,
+                                                       const IpAddr& target_ip,
+                                                       uint16_t target_port) {
+    if (closed_.load(std::memory_order_relaxed) ||
+        !local_ip.valid() || local_ip.family != target_ip.family || target_port == 0) {
+        return nullptr;
+    }
+
+    std::shared_ptr<UdpFlow> flow;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_.load(std::memory_order_relaxed)) return nullptr;
+        uint16_t local_port = allocate_ephemeral_port_locked(local_ip, target_ip,
+                                                             target_port, false);
+        if (local_port == 0) return nullptr;
+        FlowTuple tuple{0, target_ip, target_port, local_ip, local_port};
+        flow = std::make_shared<UdpFlow>(*this, tuple);
+        udp_flows_[tuple] = flow;
+    }
+    return std::make_shared<UdpFlowStream>(flow, true);
+}
+
+}  // namespace kerlico::wg::stack

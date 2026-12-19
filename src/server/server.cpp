@@ -1,14 +1,18 @@
 #include "server.hpp"
 
 #include "../inbound/socks.hpp"
-#include "../protocols/ss2022/inbound.hpp"
 #include "../protocols/anytls/anytls.hpp"
-#include "../protocols/mieru/inbound.hpp"
 #include "../protocols/hy2/hy2.hpp"
+#include "../protocols/mieru/inbound.hpp"
+#include "../protocols/openvpn/openvpn.hpp"
+#include "../protocols/ss2022/inbound.hpp"
 #include "../protocols/vless/inbound.hpp"
+#include "../protocols/vless/reality.hpp"
+#include "../protocols/wg/wg.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <cctype>
 #include <fstream>
 #include <sstream>
 
@@ -37,6 +41,121 @@ std::string setting_of(const Settings& s, const char* key, const char* alt_key =
     return {};
 }
 
+std::string json_str(const json& obj, const char* key, const char* alt = nullptr) {
+    if (!obj.is_object()) return {};
+    if (auto it = obj.find(key); it != obj.end() && it->is_string()) {
+        return it->get<std::string>();
+    }
+    if (alt != nullptr) {
+        if (auto it = obj.find(alt); it != obj.end() && it->is_string()) {
+            return it->get<std::string>();
+        }
+    }
+    return {};
+}
+
+bool json_bool(const json& obj, const char* key, bool fallback = false) {
+    if (!obj.is_object()) return fallback;
+    auto it = obj.find(key);
+    if (it == obj.end()) return fallback;
+    if (it->is_boolean()) return it->get<bool>();
+    if (it->is_string()) {
+        std::string v = it->get<std::string>();
+        if (v == "true" || v == "1") return true;
+        if (v == "false" || v == "0") return false;
+    }
+    return fallback;
+}
+
+uint16_t json_u16(const json& obj, const char* key, uint16_t fallback) {
+    if (!obj.is_object()) return fallback;
+    auto it = obj.find(key);
+    if (it == obj.end()) return fallback;
+    if (it->is_number_unsigned()) {
+        uint64_t v = it->get<uint64_t>();
+        return (v <= 65535) ? static_cast<uint16_t>(v) : fallback;
+    }
+    if (it->is_string()) {
+        try {
+            int v = std::stoi(it->get<std::string>());
+            if (v >= 0 && v <= 65535) return static_cast<uint16_t>(v);
+        } catch (...) {
+        }
+    }
+    return fallback;
+}
+
+std::vector<std::string> split_list(const std::string& text) {
+    std::vector<std::string> out;
+    std::string current;
+    for (char c : text) {
+        if (c == ',') {
+            size_t a = current.find_first_not_of(" \t");
+            size_t b = current.find_last_not_of(" \t");
+            if (a != std::string::npos) out.push_back(current.substr(a, b - a + 1));
+            current.clear();
+        } else {
+            current.push_back(c);
+        }
+    }
+    size_t a = current.find_first_not_of(" \t");
+    size_t b = current.find_last_not_of(" \t");
+    if (a != std::string::npos) out.push_back(current.substr(a, b - a + 1));
+    return out;
+}
+
+std::vector<std::string> json_str_list(const json& obj, const char* key, const char* alt = nullptr) {
+    std::vector<std::string> out;
+    if (!obj.is_object()) return out;
+    auto it = obj.find(key);
+    if (it == obj.end() && alt != nullptr) it = obj.find(alt);
+    if (it == obj.end()) return out;
+    if (it->is_string()) {
+        return split_list(it->get<std::string>());
+    }
+    if (it->is_array()) {
+        for (const auto& item : *it) {
+            if (item.is_string()) out.push_back(item.get<std::string>());
+        }
+    }
+    return out;
+}
+
+bool split_host_port(const std::string& target, std::string& host, uint16_t& port) {
+    if (target.empty()) return false;
+    if (target.front() == '[') {
+        auto rb = target.find(']');
+        if (rb == std::string::npos || rb + 2 > target.size() || target[rb + 1] != ':') {
+            return false;
+        }
+        host = target.substr(1, rb - 1);
+        try {
+            int p = std::stoi(target.substr(rb + 2));
+            if (p <= 0 || p > 65535) return false;
+            port = static_cast<uint16_t>(p);
+            return !host.empty();
+        } catch (...) {
+            return false;
+        }
+    }
+    auto colon = target.rfind(':');
+    if (colon == std::string::npos) return false;
+    host = target.substr(0, colon);
+    try {
+        int p = std::stoi(target.substr(colon + 1));
+        if (p <= 0 || p > 65535) return false;
+        port = static_cast<uint16_t>(p);
+        return !host.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string strip_cidr_prefix(const std::string& ip_or_cidr) {
+    auto slash = ip_or_cidr.find('/');
+    return (slash == std::string::npos) ? ip_or_cidr : ip_or_cidr.substr(0, slash);
+}
+
 class SocksNode {
 public:
     static std::unique_ptr<SocksNode> create(const NodeConfig& node, Outbound& outbound,
@@ -47,20 +166,29 @@ public:
 
         auto inbound = std::make_unique<SocksInbound>(node.tag, outbound, stats, is_password);
 
-        if (!node.accounts_json.empty()) {
-            json users = json::parse(node.accounts_json, nullptr, false);
-            if (users.is_array()) {
-                for (const auto& user : users) {
-                    SocksAccount account;
-                    account.email = user.value("email", std::string());
-                    account.user = user.value("user", std::string());
-                    account.pass = user.value("pass", std::string());
-                    if (account.email.empty() || account.user.empty() || account.pass.empty()) {
-                        continue;
-                    }
-                    inbound->add_user(account);
+        auto load_users_array = [&](const json& users) {
+            if (!users.is_array()) return;
+            size_t idx = 1;
+            for (const auto& user : users) {
+                if (!user.is_object()) continue;
+                SocksAccount account;
+                account.email = user.value("email", std::string());
+                if (account.email.empty()) {
+                    account.email = "socks-user-" + std::to_string(idx);
                 }
+                ++idx;
+                account.user = json_str(user, "user", "username");
+                account.pass = json_str(user, "pass", "password");
+                if (account.user.empty() || account.pass.empty()) continue;
+                inbound->add_user(account);
             }
+        };
+
+        if (!node.accounts_json.empty()) {
+            load_users_array(json::parse(node.accounts_json, nullptr, false));
+        } else if (settings.is_object()) {
+            if (settings.contains("accounts")) load_users_array(settings["accounts"]);
+            else if (settings.contains("users")) load_users_array(settings["users"]);
         }
 
         if (!inbound->listen(node.listen, node.port)) {
@@ -77,14 +205,6 @@ private:
     std::unique_ptr<SocksInbound> inbound_;
 };
 
-std::string protocol_setting(const NodeConfig& node, const char* key) {
-    json settings = json::parse(node.settings_json, nullptr, false);
-    if (!settings.is_object()) return {};
-    auto it = settings.find(key);
-    if (it == settings.end() || !it->is_string()) return {};
-    return it->get<std::string>();
-}
-
 struct ProtocolAccount {
     std::string email;
     std::string password;
@@ -93,58 +213,30 @@ struct ProtocolAccount {
 
 std::vector<ProtocolAccount> protocol_accounts(const NodeConfig& node) {
     std::vector<ProtocolAccount> accounts;
-    if (node.accounts_json.empty()) return accounts;
-    json users = json::parse(node.accounts_json, nullptr, false);
-    if (!users.is_array()) return accounts;
-    for (const auto& user : users) {
-        if (!user.is_object()) continue;
-        ProtocolAccount account;
-        account.email = user.value("email", std::string());
-        if (auto it = user.find("password"); it != user.end() && it->is_string()) {
-            account.password = it->get<std::string>();
+    auto ingest = [&](const json& users) {
+        if (!users.is_array()) return;
+        for (const auto& user : users) {
+            if (!user.is_object()) continue;
+            ProtocolAccount account;
+            account.email = user.value("email", std::string());
+            account.password = json_str(user, "password", "pass");
+            account.fields = user;
+            accounts.push_back(std::move(account));
         }
-        account.fields = user;
-        accounts.push_back(std::move(account));
+    };
+    if (!node.accounts_json.empty()) {
+        ingest(json::parse(node.accounts_json, nullptr, false));
+    } else {
+        json settings = json::parse(node.settings_json, nullptr, false);
+        if (settings.is_object() && settings.contains("users")) {
+            ingest(settings["users"]);
+        } else if (settings.is_object() && settings.contains("clients")) {
+            ingest(settings["clients"]);
+        } else if (settings.is_object() && settings.contains("peers")) {
+            ingest(settings["peers"]);
+        }
     }
     return accounts;
-}
-
-std::string account_user_key(const ProtocolAccount& account, const char* key) {
-    auto it = account.fields.find(key);
-    if (it == account.fields.end() || !it->is_string()) return {};
-    return it->get<std::string>();
-}
-
-std::vector<std::string> split_list(const std::string& text) {
-    std::vector<std::string> out;
-    std::string current;
-    for (char c : text) {
-        if (c == ',') {
-            if (!current.empty()) out.push_back(std::move(current));
-            current.clear();
-        } else {
-            current.push_back(c);
-        }
-    }
-    if (!current.empty()) out.push_back(std::move(current));
-    return out;
-}
-
-std::optional<std::array<uint8_t, 8>> parse_short_id_hex(const std::string& text) {
-    if (text.size() != 16) return std::nullopt;
-    std::array<uint8_t, 8> out{};
-    auto nibble = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    for (size_t i = 0; i < 8; ++i) {
-        int hi = nibble(text[2 * i]), lo = nibble(text[2 * i + 1]);
-        if (hi < 0 || lo < 0) return std::nullopt;
-        out[i] = uint8_t((hi << 4) | lo);
-    }
-    return out;
 }
 
 }  // namespace
@@ -190,12 +282,151 @@ bool Server::remove_user(const std::string& node_tag, const std::string& email) 
 }
 
 void Server::install_landings(const ServerConfig& config, std::string& error) {
+    auto resolver = std::make_shared<DnsResolver>(config.dns);
+    outbound_.set_dns(resolver);
+
     for (const auto& endpoint : config.landing_endpoints) {
-        if (endpoint.protocol != "socks") {
-            error = "landing protocol not compiled: " + endpoint.protocol;
+        json s = json::parse(endpoint.settings_json, nullptr, false);
+        if (!s.is_object()) s = json::object();
+        const std::string& proto = endpoint.protocol;
+        LandFn dialer;
+
+        if (proto == "socks" || proto == "socks5") {
+            SocksLandingConfig lcfg;
+            lcfg.address = endpoint.address;
+            lcfg.port = endpoint.port;
+            lcfg.user = json_str(s, "user", "username");
+            lcfg.pass = json_str(s, "pass", "password");
+            lcfg.dns = resolver;
+            dialer = make_socks_landing(std::move(lcfg));
+        } else if (proto == "ss2022") {
+            Ss2022LandingConfig lcfg;
+            lcfg.address = endpoint.address;
+            lcfg.port = endpoint.port;
+            lcfg.method = json_str(s, "method");
+            lcfg.password = json_str(s, "password", "key");
+            lcfg.dns = resolver;
+            if (lcfg.method.empty() || lcfg.password.empty()) {
+                error = "landing dial setup failed: " + endpoint.name;
+                return;
+            }
+            dialer = make_ss2022_landing(std::move(lcfg));
+        } else if (proto == "anytls") {
+            AnyTlsLandingConfig lcfg;
+            lcfg.address = endpoint.address;
+            lcfg.port = endpoint.port;
+            lcfg.password = json_str(s, "password", "pass");
+            lcfg.server_name = json_str(s, "serverName", "sni");
+            lcfg.insecure = json_bool(s, "insecure", false);
+            lcfg.ca_pem = load_pem_or_file(json_str(s, "ca", "caCertificate"));
+            lcfg.alpn = json_str_list(s, "alpn");
+            lcfg.dns = resolver;
+
+            if (s.contains("shadowtls") && s["shadowtls"].is_object()) {
+                const auto& st = s["shadowtls"];
+                lcfg.shadowtls_version =
+                    static_cast<uint8_t>(json_u16(st, "version", 3));
+                lcfg.shadowtls_password = json_str(st, "password", "pass");
+                lcfg.shadowtls_sni = json_str(st, "serverName", "sni");
+            } else if (s.contains("shadowTlsVersion") ||
+                       json_str(s, "security") == "shadowtls") {
+                lcfg.shadowtls_version =
+                    static_cast<uint8_t>(json_u16(s, "shadowTlsVersion", 3));
+                lcfg.shadowtls_password =
+                    json_str(s, "shadowTlsPassword", "handshakePassword");
+                lcfg.shadowtls_sni = json_str(s, "shadowTlsServerName", "serverName");
+            }
+
+            if (lcfg.password.empty()) {
+                error = "landing dial setup failed: " + endpoint.name;
+                return;
+            }
+            dialer = make_anytls_landing(std::move(lcfg));
+        } else if (proto == "vless") {
+            VlessLandingConfig lcfg;
+            lcfg.address = endpoint.address;
+            lcfg.port = endpoint.port;
+            lcfg.uuid = json_str(s, "id", "uuid");
+            lcfg.network = json_str(s, "network", "transport");
+            if (lcfg.network.empty()) lcfg.network = "tcp";
+            lcfg.flow = json_str(s, "flow");
+            if (lcfg.flow.empty() && (lcfg.network == "tcp" || lcfg.network == "raw")) {
+                lcfg.flow = "xtls-rprx-vision";
+            }
+            lcfg.xhttp_path = json_str(s, "path", "xhttpPath");
+            if (lcfg.xhttp_path.empty()) lcfg.xhttp_path = "/";
+            lcfg.xhttp_mode = json_str(s, "mode", "xhttpMode");
+            if (lcfg.xhttp_mode.empty()) lcfg.xhttp_mode = "stream-one";
+            lcfg.server_name = json_str(s, "serverName", "sni");
+            lcfg.public_key = json_str(s, "publicKey");
+            lcfg.short_id = json_str(s, "shortId");
+            lcfg.dns = resolver;
+            if (lcfg.uuid.empty() || lcfg.public_key.empty()) {
+                error = "landing dial setup failed: " + endpoint.name;
+                return;
+            }
+            dialer = make_vless_landing(std::move(lcfg));
+        } else if (proto == "mieru") {
+            MieruLandingConfig lcfg;
+            lcfg.address = endpoint.address;
+            lcfg.port = endpoint.port;
+            std::string tr = json_str(s, "transport", "network");
+            lcfg.transport = (tr == "udp" || tr == "UDP") ? Transport::Udp : Transport::Tcp;
+            lcfg.username = json_str(s, "username", "user");
+            lcfg.password = json_str(s, "password", "pass");
+            lcfg.dns = resolver;
+            if (lcfg.username.empty() || lcfg.password.empty()) {
+                error = "landing dial setup failed: " + endpoint.name;
+                return;
+            }
+            dialer = make_mieru_landing(std::move(lcfg));
+        } else if (proto == "hy2" || proto == "hysteria2") {
+            Hy2LandingConfig lcfg;
+            lcfg.address = endpoint.address;
+            lcfg.port = endpoint.port;
+            lcfg.password = json_str(s, "password", "auth");
+            lcfg.server_name = json_str(s, "serverName", "sni");
+            lcfg.insecure = json_bool(s, "insecure", false);
+            lcfg.ca_pem = load_pem_or_file(json_str(s, "ca", "caCertificate"));
+            lcfg.obfs_password = json_str(s, "obfsPassword", "obfs");
+            lcfg.dns = resolver;
+            if (lcfg.password.empty()) {
+                error = "landing dial setup failed: " + endpoint.name;
+                return;
+            }
+            dialer = make_hy2_landing(std::move(lcfg));
+        } else if (proto == "wg" || proto == "wireguard") {
+            WgLandingConfig lcfg;
+            lcfg.address = endpoint.address;
+            lcfg.port = endpoint.port;
+            lcfg.private_key = json_str(s, "privateKey", "secretKey");
+            lcfg.peer_public_key = json_str(s, "publicKey", "peerPublicKey");
+            lcfg.preshared_key = json_str(s, "presharedKey", "psk");
+            std::string v4 = strip_cidr_prefix(json_str(s, "localAddress", "localIpv4"));
+            if (!v4.empty()) lcfg.local_ipv4 = std::move(v4);
+            lcfg.local_ipv6 = strip_cidr_prefix(json_str(s, "localIpv6"));
+            lcfg.mtu = json_u16(s, "mtu", 1420);
+            if (s.contains("reserved") && s["reserved"].is_array() && s["reserved"].size() == 3) {
+                for (size_t i = 0; i < 3; ++i) {
+                    if (s["reserved"][i].is_number_unsigned()) {
+                        lcfg.reserved[i] = static_cast<uint8_t>(s["reserved"][i].get<unsigned>());
+                    }
+                }
+            }
+            lcfg.dns = resolver;
+            if (lcfg.private_key.empty() || lcfg.peer_public_key.empty()) {
+                error = "landing dial setup failed: " + endpoint.name;
+                return;
+            }
+            dialer = make_wg_landing(std::move(lcfg));
+        } else {
+            error = "landing protocol not compiled: " + proto;
             return;
         }
+
+        outbound_.add_landing_endpoint(LandingEndpoint{endpoint.name, std::move(dialer)});
     }
+
     for (const auto& policy : config.landing_policies) {
         outbound_.add_landing_policy({policy.name, policy.targets});
     }
@@ -205,9 +436,13 @@ void Server::install_landings(const ServerConfig& config, std::string& error) {
 }
 
 bool Server::start(const ServerConfig& config, std::string& error) {
-    // 1. Install standalone DNS module (invoked by default across all nodes).
-    auto resolver = std::make_shared<DnsResolver>(config.dns);
-    outbound_.set_dns(resolver);
+    // 1. Ensure standalone DNS module is installed (reusing the instance created
+    //    during install_landings if already configured).
+    auto resolver = outbound_.dns();
+    if (!resolver) {
+        resolver = std::make_shared<DnsResolver>(config.dns);
+        outbound_.set_dns(resolver);
+    }
     if (config.dns.listen.has_value()) {
         auto listener = std::make_unique<DnsListener>(resolver);
         uint16_t lport = config.dns.listen_port.value_or(53);
@@ -272,10 +507,14 @@ bool Server::run(const std::string& config_text, std::string& error) {
     auto config = ServerConfig::parse(config_text, error);
     if (!config.has_value()) return false;
 
+    auto resolver = std::make_shared<DnsResolver>(config->dns);
+    outbound_.set_dns(resolver);
+
     install_landings(*config, error);
     if (!error.empty()) return false;
 
-    register_inbound("socks", [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
+    // 1. SOCKS5 (noauth / password, TCP + UDP ASSOCIATE)
+    auto socks_factory = [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
         bool is_password = false;
         auto created = SocksNode::create(node, outbound, stats, is_password);
         if (!created) return false;
@@ -294,136 +533,281 @@ bool Server::run(const std::string& config_text, std::string& error) {
         }
         own_node(std::move(created));
         return true;
-    });
+    };
+    register_inbound("socks", socks_factory);
+    register_inbound("socks5", socks_factory);
 
-    register_inbound("ss2022", [this](const NodeConfig& node, Outbound& outbound,
-                                      Stats& stats) {
-        auto inbound = std::make_unique<Ss2022Inbound>(node.tag, outbound, stats,
-                                                       protocol_setting(node, "method"));
+    // 2. Shadowsocks 2022 (AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305, TCP or UDP)
+    register_inbound("ss2022", [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
+        json s = json::parse(node.settings_json, nullptr, false);
+        std::string method = json_str(s, "method");
+        std::string tr_str = json_str(s, "transport", "network");
+        Transport tr = (tr_str == "udp" || tr_str == "UDP") ? Transport::Udp : Transport::Tcp;
+
+        auto inbound = std::make_unique<Ss2022Inbound>(node.tag, outbound, stats, method);
+        std::string srv_key = json_str(s, "serverKey", "password");
+        if (!srv_key.empty() && !node.accounts_json.empty()) {
+            inbound->set_server_key(srv_key);
+        } else if (!srv_key.empty() && node.accounts_json.empty()) {
+            inbound->add_user({node.tag + "@ss2022", srv_key});
+        }
         for (const auto& account : protocol_accounts(node)) {
-            std::string pw = account.password.empty() ? account_user_key(account, "key")
-                                                      : account.password;
+            std::string pw =
+                account.password.empty() ? json_str(account.fields, "key") : account.password;
             inbound->add_user({account.email, pw});
         }
-        if (!inbound->listen(node.listen, node.port)) return false;
+        if (!inbound->listen(node.listen, node.port, tr)) return false;
         Ss2022Inbound* ptr = inbound.get();
         register_user_ops(
             node.tag,
-            [ptr](const std::string& email, const Settings& s) {
-                std::string pw = setting_of(s, "password", "key");
-                return ptr->add_user({email, pw});
+            [ptr](const std::string& email, const Settings& us) {
+                return ptr->add_user({email, setting_of(us, "password", "key")});
             },
             [ptr](const std::string& email) { return ptr->remove_user(email); });
         own_node(std::move(inbound));
         return true;
     });
 
-    register_inbound("anytls", [this](const NodeConfig& node, Outbound& outbound,
-                                      Stats& stats) {
-        auto cert = load_pem_or_file(protocol_setting(node, "certificate"));
-        auto key = load_pem_or_file(protocol_setting(node, "privateKey"));
-        if (cert.empty() || key.empty()) return false;
+    // 3. AnyTLS (`AnyTLS + TLS` and `AnyTLS + ShadowTLS v1/v2/v3`)
+    register_inbound("anytls", [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
+        json s = json::parse(node.settings_json, nullptr, false);
         auto inbound = std::make_unique<AnyTlsInbound>(node.tag, outbound, stats);
         for (const auto& account : protocol_accounts(node)) {
             inbound->add_user({account.email, account.password});
         }
-        if (!inbound->listen(node.listen, node.port, cert, key)) return false;
+
+        bool use_shadowtls = (json_str(s, "security") == "shadowtls") ||
+                             s.contains("shadowtls") ||
+                             !json_str(s, "handshakeServer", "target").empty();
+        if (use_shadowtls) {
+            ShadowTlsServerConfig scfg;
+            const json& st_obj =
+                (s.contains("shadowtls") && s["shadowtls"].is_object()) ? s["shadowtls"] : s;
+            scfg.version = static_cast<uint8_t>(json_u16(st_obj, "version",
+                                                         json_u16(s, "shadowTlsVersion", 3)));
+            scfg.password = json_str(st_obj, "password", "shadowTlsPassword");
+            if (scfg.password.empty()) {
+                scfg.password = json_str(s, "handshakePassword", "shadowTlsPassword");
+            }
+            scfg.passwords = json_str_list(st_obj, "passwords");
+            std::string target = json_str(st_obj, "handshakeServer", "target");
+            if (target.empty()) target = json_str(s, "handshakeServer", "target");
+            if (!split_host_port(target, scfg.handshake_host, scfg.handshake_port)) {
+                scfg.handshake_host = target;
+                scfg.handshake_port = json_u16(st_obj, "handshakePort", 443);
+            }
+            scfg.strict_sni = json_str_list(st_obj, "strictSni", "serverNames");
+            if (scfg.handshake_host.empty() ||
+                (scfg.password.empty() && scfg.passwords.empty())) {
+                return false;
+            }
+            if (!inbound->listen_shadowtls(node.listen, node.port, scfg)) return false;
+        } else {
+            auto cert = load_pem_or_file(json_str(s, "certificate", "certificateFile"));
+            auto key = load_pem_or_file(json_str(s, "privateKey", "keyFile"));
+            if (cert.empty() || key.empty()) return false;
+            if (!inbound->listen(node.listen, node.port, cert, key)) return false;
+        }
+
         AnyTlsInbound* ptr = inbound.get();
         register_user_ops(
             node.tag,
-            [ptr](const std::string& email, const Settings& s) {
-                return ptr->add_user({email, setting_of(s, "password")});
+            [ptr](const std::string& email, const Settings& us) {
+                return ptr->add_user({email, setting_of(us, "password", "pass")});
             },
             [ptr](const std::string& email) { return ptr->remove_user(email); });
         own_node(std::move(inbound));
         return true;
     });
 
-    register_inbound("mieru", [this](const NodeConfig& node, Outbound& outbound,
-                                    Stats& stats) {
+    // 4. mieru (TCP or UDP outer carrier)
+    register_inbound("mieru", [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
+        json s = json::parse(node.settings_json, nullptr, false);
+        std::string tr_str = json_str(s, "transport", "network");
+        Transport tr = (tr_str == "udp" || tr_str == "UDP") ? Transport::Udp : Transport::Tcp;
+        uint16_t mtu = json_u16(s, "mtu", 1400);
+
         auto inbound = std::make_unique<MieruInbound>(node.tag, outbound, stats);
         for (const auto& account : protocol_accounts(node)) {
-            auto username = account_user_key(account, "username");
-            auto password = account_user_key(account, "password");
+            auto username = json_str(account.fields, "username", "user");
+            auto password = json_str(account.fields, "password", "pass");
             if (username.empty() || password.empty()) return false;
             inbound->add_user({account.email, username, password});
         }
-        if (!inbound->listen(node.listen, node.port)) return false;
+        if (!inbound->listen(node.listen, node.port, tr, mtu)) return false;
         MieruInbound* ptr = inbound.get();
         register_user_ops(
             node.tag,
-            [ptr](const std::string& email, const Settings& s) {
-                return ptr->add_user({email, setting_of(s, "username"), setting_of(s, "password")});
+            [ptr](const std::string& email, const Settings& us) {
+                return ptr->add_user(
+                    {email, setting_of(us, "username", "user"), setting_of(us, "password", "pass")});
             },
             [ptr](const std::string& email) { return ptr->remove_user(email); });
         own_node(std::move(inbound));
         return true;
     });
 
-    register_inbound("hy2", [this](const NodeConfig& node, Outbound& outbound,
-                                  Stats& stats) {
-        auto cert = load_pem_or_file(protocol_setting(node, "certificate"));
-        auto key = load_pem_or_file(protocol_setting(node, "privateKey"));
+    // 5. Hysteria 2 (`hy2` / `hysteria2`)
+    auto hy2_factory = [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
+        json s = json::parse(node.settings_json, nullptr, false);
+        auto cert = load_pem_or_file(json_str(s, "certificate", "certificateFile"));
+        auto key = load_pem_or_file(json_str(s, "privateKey", "keyFile"));
         if (cert.empty() || key.empty()) return false;
+        bool allow_udp = json_bool(s, "allowUdp", true);
+        std::string obfs = json_str(s, "obfsPassword", "obfs");
+
         auto inbound = std::make_unique<Hy2Inbound>(node.tag, outbound, stats);
+        if (!obfs.empty()) inbound->set_obfs_password(obfs);
         for (const auto& account : protocol_accounts(node)) {
-            inbound->add_user({account.email, account.password});
+            std::string pw =
+                account.password.empty() ? json_str(account.fields, "auth") : account.password;
+            inbound->add_user({account.email, pw});
         }
-        if (!inbound->listen(node.listen, node.port, cert, key)) return false;
+        if (!inbound->listen(node.listen, node.port, cert, key, allow_udp)) return false;
         Hy2Inbound* ptr = inbound.get();
         register_user_ops(
             node.tag,
-            [ptr](const std::string& email, const Settings& s) {
-                return ptr->add_user({email, setting_of(s, "password")});
+            [ptr](const std::string& email, const Settings& us) {
+                return ptr->add_user({email, setting_of(us, "password", "auth")});
             },
             [ptr](const std::string& email) { return ptr->remove_user(email); });
         own_node(std::move(inbound));
         return true;
-    });
+    };
+    register_inbound("hy2", hy2_factory);
+    register_inbound("hysteria2", hy2_factory);
 
-    register_inbound("vless", [this](const NodeConfig& node, Outbound& outbound,
-                                    Stats& stats) {
-        auto private_key = protocol_setting(node, "privateKey");
-        auto server_name_text = protocol_setting(node, "serverNames");
-        auto short_id_text = protocol_setting(node, "shortIds");
-        auto target = protocol_setting(node, "target");
+    // 6. VLESS (`vless + tcp + XTLS-Vision + REALITY` and `vless + xhttp + REALITY`)
+    register_inbound("vless", [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
+        json s = json::parse(node.settings_json, nullptr, false);
+        auto private_key = json_str(s, "privateKey");
+        auto target = json_str(s, "target", "dest");
         if (private_key.empty() || target.empty()) return false;
-        std::set<std::string> server_names;
-        for (auto& name : split_list(server_name_text)) {
-            server_names.insert(std::move(name));
-        }
-        std::set<std::array<uint8_t, 8>> short_ids;
-        for (auto& id : split_list(short_id_text)) {
-            if (auto parsed = parse_short_id_hex(id)) short_ids.insert(*parsed);
-        }
-        if (short_ids.empty()) {
-            // Allow empty shortId ("") when shortIds is omitted or empty.
-            short_ids.insert(std::array<uint8_t, 8>{});
-        }
-        auto colon = target.rfind(':');
-        if (colon == std::string::npos) return false;
-        auto dest_host = target.substr(0, colon);
-        uint16_t dest_port = uint16_t(std::stoi(target.substr(colon + 1)));
-        if (server_names.empty() || dest_port == 0) return false;
 
-        std::string node_flow = protocol_setting(node, "flow");
+        std::set<std::string> server_names;
+        for (auto& name : json_str_list(s, "serverNames", "serverName")) {
+            if (!name.empty()) server_names.insert(std::move(name));
+        }
+
+        std::set<std::array<uint8_t, 8>> short_ids;
+        auto sid_list = json_str_list(s, "shortIds", "shortId");
+        if (sid_list.empty()) {
+            short_ids.insert(std::array<uint8_t, 8>{});
+        } else {
+            for (const auto& sid_txt : sid_list) {
+                auto parsed = vless::reality::parse_short_id(sid_txt);
+                if (!parsed.has_value()) return false;
+                short_ids.insert(*parsed);
+            }
+        }
+
+        std::string dest_host;
+        uint16_t dest_port = 0;
+        if (!split_host_port(target, dest_host, dest_port) || server_names.empty()) {
+            return false;
+        }
+
+        VlessListenOptions opts;
+        opts.network = json_str(s, "network", "transport");
+        if (opts.network.empty()) opts.network = "tcp";
+        opts.xhttp_path = json_str(s, "path", "xhttpPath");
+        if (opts.xhttp_path.empty()) opts.xhttp_path = "/";
+        opts.xhttp_mode = json_str(s, "mode", "xhttpMode");
+        if (opts.xhttp_mode.empty()) opts.xhttp_mode = "auto";
+
+        bool is_xhttp = (opts.network == "xhttp" || opts.network == "splithttp");
+        std::string node_flow = json_str(s, "flow");
+        if (node_flow.empty() && !is_xhttp) {
+            node_flow = "xtls-rprx-vision";
+        }
+
         auto inbound = std::make_unique<VlessInbound>(node.tag, outbound, stats);
         for (const auto& account : protocol_accounts(node)) {
-            std::string flow = account_user_key(account, "flow");
+            std::string flow = json_str(account.fields, "flow");
             if (flow.empty()) flow = node_flow;
-            inbound->add_user({account.email, account_user_key(account, "id"), flow});
+            std::string id = json_str(account.fields, "id", "uuid");
+            if (!inbound->add_user({account.email, id, flow})) return false;
         }
-        if (!inbound->listen(node.listen, node.port, private_key, server_names,
-                              short_ids, dest_host, dest_port)) {
+        if (!inbound->listen_ex(node.listen, node.port, private_key, server_names, short_ids,
+                                dest_host, dest_port, opts)) {
             return false;
         }
         VlessInbound* ptr = inbound.get();
         register_user_ops(
             node.tag,
-            [ptr, node_flow](const std::string& email, const Settings& s) {
-                std::string flow = setting_of(s, "flow");
+            [ptr, node_flow](const std::string& email, const Settings& us) {
+                std::string flow = setting_of(us, "flow");
                 if (flow.empty()) flow = node_flow;
-                return ptr->add_user({email, setting_of(s, "id"), flow});
+                return ptr->add_user({email, setting_of(us, "id", "uuid"), flow});
+            },
+            [ptr](const std::string& email) { return ptr->remove_user(email); });
+        own_node(std::move(inbound));
+        return true;
+    });
+
+    // 7. WireGuard (`wg` / `wireguard`)
+    auto wg_factory = [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
+        json s = json::parse(node.settings_json, nullptr, false);
+        std::string priv = json_str(s, "privateKey", "secretKey");
+        uint16_t mtu = json_u16(s, "mtu", 1420);
+        if (priv.empty()) return false;
+
+        auto inbound = std::make_unique<WgInbound>(node.tag, outbound, stats);
+        for (const auto& account : protocol_accounts(node)) {
+            WgPeerAccount peer;
+            peer.email = account.email;
+            peer.public_key = json_str(account.fields, "publicKey");
+            peer.preshared_key = json_str(account.fields, "presharedKey", "psk");
+            peer.allowed_ips = json_str_list(account.fields, "allowedIPs", "allowedIps");
+            if (!inbound->add_user(peer)) return false;
+        }
+        if (!inbound->listen(node.listen, node.port, priv, mtu)) return false;
+        WgInbound* ptr = inbound.get();
+        register_user_ops(
+            node.tag,
+            [ptr](const std::string& email, const Settings& us) {
+                WgPeerAccount peer;
+                peer.email = email;
+                peer.public_key = setting_of(us, "publicKey");
+                peer.preshared_key = setting_of(us, "presharedKey", "psk");
+                peer.allowed_ips = split_list(setting_of(us, "allowedIPs", "allowedIps"));
+                return ptr->add_user(peer);
+            },
+            [ptr](const std::string& email) { return ptr->remove_user(email); });
+        own_node(std::move(inbound));
+        return true;
+    };
+    register_inbound("wg", wg_factory);
+    register_inbound("wireguard", wg_factory);
+
+    // 8. OpenVPN (`openvpn + tcp`)
+    register_inbound("openvpn", [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
+        json s = json::parse(node.settings_json, nullptr, false);
+        OpenVpnServerConfig ocfg;
+        ocfg.ca_pem = load_pem_or_file(json_str(s, "ca", "caCertificate"));
+        ocfg.cert_pem = load_pem_or_file(json_str(s, "certificate", "certificateFile"));
+        ocfg.key_pem = load_pem_or_file(json_str(s, "privateKey", "keyFile"));
+        std::string subnet = json_str(s, "subnet", "subnetV4");
+        if (!subnet.empty()) ocfg.subnet_v4 = std::move(subnet);
+        ocfg.mtu = json_u16(s, "mtu", 1400);
+        if (ocfg.ca_pem.empty() || ocfg.cert_pem.empty() || ocfg.key_pem.empty()) {
+            return false;
+        }
+
+        auto inbound = std::make_unique<OpenVpnInbound>(node.tag, outbound, stats);
+        for (const auto& account : protocol_accounts(node)) {
+            std::string cn = json_str(account.fields, "commonName", "cn");
+            if (cn.empty()) cn = account.email;
+            if (!inbound->add_user({account.email, cn})) return false;
+        }
+        if (!inbound->listen(node.listen, node.port, ocfg)) return false;
+        OpenVpnInbound* ptr = inbound.get();
+        register_user_ops(
+            node.tag,
+            [ptr](const std::string& email, const Settings& us) {
+                std::string cn = setting_of(us, "commonName", "cn");
+                if (cn.empty()) cn = email;
+                return ptr->add_user({email, cn});
             },
             [ptr](const std::string& email) { return ptr->remove_user(email); });
         own_node(std::move(inbound));

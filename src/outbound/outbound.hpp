@@ -55,6 +55,8 @@ public:
     virtual size_t read(uint8_t* buffer, size_t capacity) = 0;
     // Writes to the user connection. Returns bytes accepted.
     virtual size_t write(const uint8_t* data, size_t length) = 0;
+    // Signals TCP write half-close (EOF on outgoing direction) while keeping reads open.
+    virtual void close_write() {}
     // Reports the dial result to the client protocol before copying starts.
     virtual void report_connect(bool ok) { (void)ok; }
 };

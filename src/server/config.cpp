@@ -173,7 +173,8 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             error = "bad node " + node.tag;
             return std::nullopt;
         }
-        if (node.listen != "0.0.0.0" && node.listen != "::") {
+        if (node.listen != "0.0.0.0" && node.listen != "::" &&
+            node.listen != "127.0.0.1" && node.listen != "::1") {
             error = "bad listen " + node.listen;
             return std::nullopt;
         }

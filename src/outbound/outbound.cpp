@@ -248,6 +248,8 @@ public:
         return inner_->write(data, length);
     }
 
+    void close_write() override { inner_->close_write(); }
+
     void report_connect(bool ok) override { inner_->report_connect(ok); }
 
 private:
@@ -764,6 +766,9 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
             if (down_done.load(std::memory_order_relaxed)) break;
         }
         down_done.store(true, std::memory_order_relaxed);
+        if (destination.transport == Transport::Tcp) {
+            flow.stream->close_write();
+        }
     });
 
     uint8_t buffer[64 * 1024];
@@ -851,6 +856,9 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                 if (down_done.load(std::memory_order_relaxed)) break;
             }
             down_done.store(true, std::memory_order_relaxed);
+            if (destination.transport == Transport::Tcp) {
+                flow.stream->close_write();
+            }
         });
 
         uint8_t up_buf[64 * 1024];
@@ -883,6 +891,9 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             if (counters.endpoint_uplink) {
                 counters.endpoint_uplink->fetch_add(sent, std::memory_order_relaxed);
             }
+        }
+        if (destination.transport == Transport::Tcp) {
+            remote->close_write();
         }
         down_done.store(true, std::memory_order_relaxed);
         down.join();

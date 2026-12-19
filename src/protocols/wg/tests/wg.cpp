@@ -151,6 +151,68 @@ int main() {
     assert(!MessageInitiation::unmarshal(resp_wire.data(), resp_wire.size()).has_value());
     assert(!MessageResponse::unmarshal(init_wire.data(), init_wire.size()).has_value());
 
+    // Official WireGuard Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s initial constants
+    // (verified against wireguard-go and boringtun).
+    const uint8_t expected_init_ck[32] = {
+        96,  226, 109, 174, 243, 39,  239, 192, 46,  195, 53,
+        226, 160, 37,  210, 208, 22,  235, 66,  6,   248, 114,
+        119, 245, 45,  56,  209, 152, 139, 120, 205, 54};
+    const uint8_t expected_init_hash[32] = {
+        34,  17,  179, 97,  8,   26,  197, 102, 105, 18,  67,
+        219, 69,  138, 213, 50,  45,  156, 108, 102, 34,  147,
+        232, 183, 14,  225, 156, 101, 186, 7,   158, 243};
+    assert(equal32(initial_chain_key(), expected_init_ck));
+    assert(equal32(initial_chain_hash(), expected_init_hash));
+
+    // Full Noise_IKpsk2 handshake + Type 4 transport roundtrip + replay check.
+    std::array<uint8_t, 32> psk{};
+    psk[0] = 0x55;
+    InitiatorHandshake hs_state{};
+    auto hs_init = initiate_handshake(a_priv, b_pub, psk, 0x11223344u, hs_state);
+    assert(hs_init.has_value() && hs_init->size() == kInitiationSize);
+
+    auto parsed_init = verify_and_extract_peer(b_priv, b_pub, hs_init->data(), hs_init->size());
+    assert(parsed_init.has_value());
+    assert(parsed_init->initiator_static == a_pub);
+
+    auto accepted = respond_handshake(b_priv, *parsed_init, psk, std::nullopt, 0xAABBCCDDu);
+    assert(accepted.has_value() && accepted->response_wire.size() == kResponseSize);
+
+    // Replayed TAI64N timestamp must be rejected.
+    assert(!respond_handshake(b_priv, *parsed_init, psk, accepted->tai64n, 0xAABBCCEEu).has_value());
+
+    // Wrong PSK must fail handshake completion on initiator.
+    InitiatorHandshake bad_psk_state = hs_state;
+    bad_psk_state.psk[0] ^= 0xFF;
+    assert(!complete_handshake(bad_psk_state,
+                               accepted->response_wire.data(),
+                               accepted->response_wire.size()).has_value());
+
+    auto init_sess = complete_handshake(hs_state,
+                                        accepted->response_wire.data(),
+                                        accepted->response_wire.size());
+    assert(init_sess.has_value());
+    assert(init_sess->peer_index == 0xAABBCCDDu);
+    assert(init_sess->keys.send_key == accepted->session.keys.recv_key);
+    assert(init_sess->keys.recv_key == accepted->session.keys.send_key);
+
+    // Type 4 Transport Data seal/open + 8128-packet replay window check.
+    ReplayWindow resp_replay{};
+    std::vector<uint8_t> sample_ip(20, 0x45);
+    auto t4 = seal_transport_packet(init_sess->peer_index, init_sess->keys,
+                                    sample_ip.data(), sample_ip.size(), 1420);
+    assert(t4.has_value() && (*t4)[0] == 4);
+    std::vector<uint8_t> dec_ip;
+    assert(open_transport_packet(accepted->session.local_index,
+                                 accepted->session.keys, resp_replay,
+                                 t4->data(), t4->size(), dec_ip));
+    assert(dec_ip.size() == 32);  // 20-byte IP packet padded to 32-byte multiple of 16
+    assert(std::memcmp(dec_ip.data(), sample_ip.data(), 20) == 0);
+    // Exact replay rejected!
+    assert(!open_transport_packet(accepted->session.local_index,
+                                  accepted->session.keys, resp_replay,
+                                  t4->data(), t4->size(), dec_ip));
+
     std::printf("wireguard noise core tests ok\n");
     return 0;
 }

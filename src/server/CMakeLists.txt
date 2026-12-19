@@ -4,7 +4,7 @@ add_library(kerlico-server STATIC
   server.cpp
 )
 target_link_libraries(kerlico-server PUBLIC kerlico-dns kerlico-outbound kerlico-inbound
-  PRIVATE kerlico-ss2022 kerlico-anytls kerlico-mieru kerlico-hy2 kerlico-vless kerlico-quic kerlico-ssl kerlico-crypto)
+  PRIVATE kerlico-ss2022 kerlico-anytls kerlico-mieru kerlico-hy2 kerlico-vless kerlico-wg kerlico-openvpn kerlico-quic kerlico-ssl kerlico-crypto)
 target_include_directories(kerlico-server
   PUBLIC ${CMAKE_SOURCE_DIR}/third_party
   PRIVATE ${CMAKE_SOURCE_DIR}/third_party/lsquic/src/lshpack)
