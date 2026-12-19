@@ -375,7 +375,7 @@ flowchart LR
 | socks5 | RFC 1928 / RFC 1929 | `InboundStream` 暴露底层 fd，Linux 下走内核 `splice()` 零拷贝管道；UDP `sendmsg` 双段 `iovec` 零拷贝封装、控制连接同源 IP 校验与可回收工作线程 |
 | vless | Xray-core（VLESS / XUDP / REALITY / Vision / XHTTP） | Vision 进入 `kCommandDirect` 后自动切换至内核 `splice()` 零拷贝直通（含跨块 TLS 状态机）；REALITY 24B 加密 TLS 1.3 Fatal Alert 与启动期目标站 Post-Handshake 探测；XHTTP H2 流/线程即时回收、`stream-one` 与未鉴权 POST 限额；XUDP `GlobalID` FullCone 保持 |
 | anytls | enfein/anytls、shadow-tls（v1/v2/v3） | `[7B 帧头 + 负载]` 合并单 TLS 记录写出、非阻塞 Mux 防队头死锁、拨号完成延后 `CmdSynAck` 与 Landing 会话池复用；ShadowTLS v3 支持 TLS 1.3 `HelloRetryRequest` 与 TLS 1.2 降级无篡改回落 |
-| mieru | enfein/mieru 官方 `docs/protocol.md` | 单 `HMAC_CTX` PBKDF2 与 2 分钟时间窗 AEAD 会话缓存、连续环形重组缓冲、TCP 段合并写出、AEAD 后双代防重放、UDP 可靠关流与零窗口恢复主动 ACK |
+| mieru | enfein/mieru 官方 `docs/protocol.md` | 单 `HMAC_CTX` PBKDF2 与 2 分钟时间窗 AEAD 会话缓存、连续环形重组缓冲、TCP 段合并写出、AEAD 后双代防重放、UDP 零窗口恢复主动 ACK、自适应 RTT/RTO + 1.5x 退避与重复 ACK 快速重传、UDP 优雅关流排空全部在途数据后再发 `CloseSessionRequest`（含接收端序号感知宽限与截断报错，同步上游 `#332` / `44524e35` / `b99dde99`） |
 | hy2 | apernet/hysteria 官方协议文档 | 连续 2-span `RingBuffer`（空闲自动回收）+ `lsquic_stream_wantread` 真流控背压 + `lsquic_stream_writev` 零拷贝刷写、2 MiB/512 KiB 低驻留流控窗口、Linux `recvmmsg`/`sendmmsg` 批量收发、Salamander `-8B` MTU 适配与未知 H3 流隔离 |
 | wg | RFC 8436 / WireGuard 白皮书 | 共享 `libkerlico-ipstack`（RFC 9293 零窗口持久探测、`SND.WL1/WL2`、三次握手后派发、RFC 6298 1s 初始 RTO）、`TransportKeys` 常驻缓存 `EVP_AEAD_CTX`、120s 主动 Rekey / 180s 密钥过期 / 双密钥槽 / Type 3 `CookieReply` 与 `MAC2` |
 | openvpn | OpenVPN 2.x TCP 载体与 control/data 帧格式 | 共享 `libkerlico-ipstack`、`EVP_AEAD_CTX_seal_scatter` 写入复用发送缓冲、1 小时 `key_id` 软重置无缝重协商与双槽数据密钥、控制通道 8 帧滑动重传窗口、内层 IPv4/IPv6 源地址防伪造 |
