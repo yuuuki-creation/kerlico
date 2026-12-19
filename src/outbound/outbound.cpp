@@ -9,6 +9,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <csignal>
 #include <cstring>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -30,6 +31,12 @@
 namespace kerlico {
 
 namespace {
+
+#ifdef SIGPIPE
+struct IgnoreSigpipeInit {
+    IgnoreSigpipeInit() noexcept { std::signal(SIGPIPE, SIG_IGN); }
+} const g_ignore_sigpipe_init{};
+#endif
 
 thread_local bool g_in_landing_dial = false;
 

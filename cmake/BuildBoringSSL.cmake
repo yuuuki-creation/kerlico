@@ -6,12 +6,16 @@ function(kerlico_build_boringssl)
     if(NOT EXISTS "${BORINGSSL_OUT}/libcrypto.a")
         execute_process(
             COMMAND ${CMAKE_COMMAND} -E make_directory "${BORINGSSL_OUT}")
+        set(KERLICO_BSSL_ARGS
+            -DCMAKE_BUILD_TYPE=Release
+            -DBUILD_SHARED_LIBS=OFF
+            -DBUILD_TESTING=OFF
+            -DBORINGSSL_ALLOW_CXX_RUNTIME=ON)
+        if(CMAKE_TOOLCHAIN_FILE)
+            list(APPEND KERLICO_BSSL_ARGS "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
+        endif()
         execute_process(
-            COMMAND ${CMAKE_COMMAND} ${BORINGSSL_SRC}
-                    -DCMAKE_BUILD_TYPE=Release
-                    -DBUILD_SHARED_LIBS=OFF
-                    -DBUILD_TESTING=OFF
-                    -DBORINGSSL_ALLOW_CXX_RUNTIME=ON
+            COMMAND ${CMAKE_COMMAND} ${BORINGSSL_SRC} ${KERLICO_BSSL_ARGS}
             WORKING_DIRECTORY "${BORINGSSL_OUT}"
             RESULT_VARIABLE configured)
         if(NOT configured EQUAL 0)
