@@ -170,6 +170,16 @@ SpliceResult splice_stream_loop(
         }
     };
 
+    auto sub_traffic = [&](size_t bytes) {
+        if (bytes == 0) return;
+        dir_counters[0]->fetch_sub(bytes, std::memory_order_relaxed);
+        dir_counters[1]->fetch_sub(bytes, std::memory_order_relaxed);
+        dir_counters[2]->fetch_sub(bytes, std::memory_order_relaxed);
+        if (endpoint_counter) {
+            endpoint_counter->fetch_sub(bytes, std::memory_order_relaxed);
+        }
+    };
+
     constexpr size_t kSpliceChunk = 65536;
     bool any_read_spliced = false;
     bool any_write_spliced = false;
@@ -200,7 +210,10 @@ SpliceResult splice_stream_loop(
         }
         any_read_spliced = true;
 
-        size_t remaining = static_cast<size_t>(r);
+        const size_t total_chunk = static_cast<size_t>(r);
+        add_traffic(total_chunk);
+
+        size_t remaining = total_chunk;
         size_t sent = 0;
         bool write_err = false;
         while (remaining > 0) {
@@ -248,7 +261,7 @@ SpliceResult splice_stream_loop(
                             break;
                         }
                     }
-                    add_traffic(sent);
+                    if (sent < total_chunk) sub_traffic(total_chunk - sent);
                     return write_err ? SpliceResult::Error : SpliceResult::Unsupported;
                 }
                 write_err = true;
@@ -263,7 +276,9 @@ SpliceResult splice_stream_loop(
             remaining -= static_cast<size_t>(w);
         }
 
-        add_traffic(sent);
+        if (sent < total_chunk) {
+            sub_traffic(total_chunk - sent);
+        }
         if (write_err) {
             return SpliceResult::Error;
         }
@@ -1850,6 +1865,9 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
             break;
         }
         if (n == 0) break;
+        counters.uplink[0]->fetch_add(n, std::memory_order_relaxed);
+        counters.uplink[1]->fetch_add(n, std::memory_order_relaxed);
+        counters.uplink[2]->fetch_add(n, std::memory_order_relaxed);
         size_t sent = 0;
         while (sent < n) {
             ssize_t w = ::send(fd, up_buf->data + sent, n - sent, send_flags());
@@ -1861,9 +1879,12 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
             }
             sent += static_cast<size_t>(w);
         }
-        counters.uplink[0]->fetch_add(sent, std::memory_order_relaxed);
-        counters.uplink[1]->fetch_add(sent, std::memory_order_relaxed);
-        counters.uplink[2]->fetch_add(sent, std::memory_order_relaxed);
+        if (sent < n) {
+            const size_t unsent = n - sent;
+            counters.uplink[0]->fetch_sub(unsent, std::memory_order_relaxed);
+            counters.uplink[1]->fetch_sub(unsent, std::memory_order_relaxed);
+            counters.uplink[2]->fetch_sub(unsent, std::memory_order_relaxed);
+        }
         if (up_error) break;
     }
     if (destination.transport == Transport::Tcp && !up_error) {
@@ -2000,6 +2021,12 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                 break;
             }
             if (n == 0) break;
+            counters.uplink[0]->fetch_add(n, std::memory_order_relaxed);
+            counters.uplink[1]->fetch_add(n, std::memory_order_relaxed);
+            counters.uplink[2]->fetch_add(n, std::memory_order_relaxed);
+            if (counters.endpoint_uplink) {
+                counters.endpoint_uplink->fetch_add(n, std::memory_order_relaxed);
+            }
             size_t sent = 0;
             while (sent < n) {
                 size_t w = 0;
@@ -2017,11 +2044,14 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                 }
                 sent += w;
             }
-            counters.uplink[0]->fetch_add(sent, std::memory_order_relaxed);
-            counters.uplink[1]->fetch_add(sent, std::memory_order_relaxed);
-            counters.uplink[2]->fetch_add(sent, std::memory_order_relaxed);
-            if (counters.endpoint_uplink) {
-                counters.endpoint_uplink->fetch_add(sent, std::memory_order_relaxed);
+            if (sent < n) {
+                const size_t unsent = n - sent;
+                counters.uplink[0]->fetch_sub(unsent, std::memory_order_relaxed);
+                counters.uplink[1]->fetch_sub(unsent, std::memory_order_relaxed);
+                counters.uplink[2]->fetch_sub(unsent, std::memory_order_relaxed);
+                if (counters.endpoint_uplink) {
+                    counters.endpoint_uplink->fetch_sub(unsent, std::memory_order_relaxed);
+                }
             }
             if (up_error) break;
         }
