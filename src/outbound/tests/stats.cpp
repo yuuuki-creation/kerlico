@@ -1,6 +1,7 @@
 #include "../outbound.hpp"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 
 using namespace kerlico;
 

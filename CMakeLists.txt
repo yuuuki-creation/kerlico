@@ -13,6 +13,11 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 
 enable_testing()
 
+file(GLOB_RECURSE KERLICO_TEST_SOURCES "${CMAKE_SOURCE_DIR}/src/*/tests/*.cpp")
+if(KERLICO_TEST_SOURCES)
+  set_source_files_properties(${KERLICO_TEST_SOURCES} PROPERTIES COMPILE_OPTIONS "-UNDEBUG")
+endif()
+
 include(cmake/BuildBoringSSL.cmake)
 kerlico_build_boringssl()
 
