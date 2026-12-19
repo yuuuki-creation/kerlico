@@ -31,6 +31,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -810,6 +811,7 @@ private:
 }  // namespace
 
 int main() {
+    std::signal(SIGPIPE, SIG_IGN);
     LocalTcpEchoServer tcp_echo;
     LocalUdpEchoServer udp_echo;
 

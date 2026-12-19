@@ -598,7 +598,8 @@ bool Server::run(const std::string& config_text, std::string& error) {
             }
             scfg.strict_sni = json_str_list(st_obj, "strictSni", "serverNames");
             if (scfg.handshake_host.empty() ||
-                (scfg.password.empty() && scfg.passwords.empty())) {
+                ((scfg.version == 2 || scfg.version == 3) && scfg.password.empty() &&
+                 scfg.passwords.empty())) {
                 return false;
             }
             if (!inbound->listen_shadowtls(node.listen, node.port, scfg)) return false;
