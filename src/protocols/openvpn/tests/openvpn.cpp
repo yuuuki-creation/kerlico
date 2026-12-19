@@ -168,6 +168,98 @@ int main() {
         assert(ref_csum(t6.data() + 40, 20 + len, ph6) == 0);
     }
 
+    // Regression test: `try_parse_client_km2` split right after `password` preserves `peer_info`.
+    {
+        auto append_km2_str = [](std::vector<uint8_t>& out, const std::string& s) {
+            uint16_t n = static_cast<uint16_t>(s.size() + 1);
+            out.push_back(static_cast<uint8_t>((n >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>(n & 0xFFu));
+            out.insert(out.end(), s.begin(), s.end());
+            out.push_back(0);
+        };
+
+        std::vector<uint8_t> km2;
+        km2.insert(km2.end(), {0, 0, 0, 0, 2});
+        km2.insert(km2.end(), 48, 0x11);  // pre_master
+        km2.insert(km2.end(), 32, 0x22);  // random1
+        km2.insert(km2.end(), 32, 0x33);  // random2
+        append_km2_str(km2, "V4,dev-type tun,cipher AES-256-GCM");
+        km2.insert(km2.end(), {0, 0});  // empty username
+        km2.insert(km2.end(), {0, 0});  // empty password
+        const size_t split_after_password = km2.size();
+        const std::string expected_peer_info =
+            "IV_VER=2.6.12\nIV_PROTO=10\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\n";
+        append_km2_str(km2, expected_peer_info);
+
+        ClientKm2Parsed parsed{};
+        // Truncated right after password: MUST return 0 (NeedMore), NOT 1 with empty peer_info!
+        std::vector<uint8_t> part1(km2.begin(),
+                                   km2.begin() + static_cast<ptrdiff_t>(split_after_password));
+        assert(try_parse_client_km2(part1, parsed) == 0);
+
+        // Truncated after 1 byte of peer_info length prefix: NeedMore.
+        std::vector<uint8_t> part2(km2.begin(),
+                                   km2.begin() + static_cast<ptrdiff_t>(split_after_password + 1));
+        assert(try_parse_client_km2(part2, parsed) == 0);
+
+        // Truncated midway through peer_info: NeedMore.
+        std::vector<uint8_t> part3(km2.begin(),
+                                   km2.begin() + static_cast<ptrdiff_t>(split_after_password + 10));
+        assert(try_parse_client_km2(part3, parsed) == 0);
+
+        // Full km2 buffer: complete parse preserving full peer_info!
+        assert(try_parse_client_km2(km2, parsed) == 1);
+        assert(parsed.peer_info == expected_peer_info);
+        assert(parsed.consumed == km2.size());
+    }
+
+    // Regression test: large (>10 KB) control flight windowing (<= 8 unacked in flight) + RTO.
+    {
+        ReliableControlSender sender(/*key_id=*/0);
+        std::array<uint8_t, 8> srv_sid = {1, 2, 3, 4, 5, 6, 7, 8};
+        std::array<uint8_t, 8> cli_sid = {8, 7, 6, 5, 4, 3, 2, 1};
+        std::vector<uint8_t> chunk(1000, 0xAB);
+
+        // Enqueue 12 x 1000-byte fragments (12 KB > 8 KB certificate chain flight).
+        for (int i = 0; i < 12; ++i) {
+            uint32_t mid = sender.enqueue(ControlV1, {}, chunk.data(), chunk.size());
+            assert(mid == static_cast<uint32_t>(i));
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::vector<uint8_t>> tx;
+        sender.collect_to_send(t0, srv_sid, cli_sid, tx);
+        assert(tx.size() == ReliableControlSender::kMaxInFlight);  // strictly <= 8 in flight!
+        assert(sender.in_flight_count() == 8);
+        assert(sender.pending_count() == 4);
+        assert(sender.is_sent(7));
+        assert(!sender.is_sent(8));
+
+        // Second collect before any ACK emits 0 frames.
+        tx.clear();
+        sender.collect_to_send(t0 + std::chrono::milliseconds(100), srv_sid, cli_sid, tx);
+        assert(tx.empty());
+
+        // No retransmit before 2s; 8 retransmits after 2s.
+        sender.collect_retransmits(t0 + std::chrono::milliseconds(1500), srv_sid, cli_sid, tx);
+        assert(tx.empty());
+        sender.collect_retransmits(t0 + std::chrono::milliseconds(2100), srv_sid, cli_sid, tx);
+        assert(tx.size() == 8);
+
+        // Client ACKs first 4 frames -> window slides and emits remaining 4 queued frames (8..11).
+        sender.on_acks({0, 1, 2, 3});
+        tx.clear();
+        sender.collect_to_send(t0 + std::chrono::milliseconds(2200), srv_sid, cli_sid, tx);
+        assert(tx.size() == 4);
+        assert(sender.in_flight_count() == 8);
+        assert(sender.pending_count() == 0);
+        assert(sender.is_sent(11));
+
+        // Client ACKs remaining 8 frames -> queue completely empty.
+        sender.on_acks({4, 5, 6, 7, 8, 9, 10, 11});
+        assert(sender.total_unacked() == 0);
+    }
+
     std::printf("openvpn packet layer tests ok\n");
     return 0;
 }

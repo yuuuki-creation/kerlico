@@ -1,6 +1,7 @@
 #include "openvpn.hpp"
 
 #include <openssl/aead.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 
@@ -269,6 +270,7 @@ const char* cipher_name(DataCipherKind kind) {
 
 struct DataChannelCipher::Impl {
     bool initialized{false};
+    uint8_t key_id{0};
     std::array<uint8_t, 4> peer_header{};
     EVP_AEAD_CTX send_ctx{};
     EVP_AEAD_CTX recv_ctx{};
@@ -288,6 +290,8 @@ struct DataChannelCipher::Impl {
     ~Impl() {
         EVP_AEAD_CTX_cleanup(&send_ctx);
         EVP_AEAD_CTX_cleanup(&recv_ctx);
+        OPENSSL_cleanse(send_salt.data(), send_salt.size());
+        OPENSSL_cleanse(recv_salt.data(), recv_salt.size());
     }
 
     bool window_test(uint32_t delta) const {
@@ -399,6 +403,7 @@ bool DataChannelCipher::init(DataCipherKind kind,
     impl_->peer_header[2] = static_cast<uint8_t>((op_peer >> 8) & 0xFFu);
     impl_->peer_header[3] = static_cast<uint8_t>(op_peer & 0xFFu);
 
+    impl_->key_id = key_id;
     impl_->next_tx_id = 0;
     impl_->highest_rx_id = 0;
     impl_->window_lo = 0;
@@ -490,6 +495,187 @@ std::optional<std::vector<uint8_t>> DataChannelCipher::open(const uint8_t* frame
     std::vector<uint8_t> plain;
     if (!open(frame, frame_len, plain)) return std::nullopt;
     return plain;
+}
+
+bool DataChannelCipher::initialized() const {
+    return impl_->initialized;
+}
+
+uint8_t DataChannelCipher::key_id() const {
+    return impl_->key_id;
+}
+
+void DataChannelCipher::reset() {
+    EVP_AEAD_CTX_cleanup(&impl_->send_ctx);
+    EVP_AEAD_CTX_cleanup(&impl_->recv_ctx);
+    EVP_AEAD_CTX_zero(&impl_->send_ctx);
+    EVP_AEAD_CTX_zero(&impl_->recv_ctx);
+    OPENSSL_cleanse(impl_->send_salt.data(), impl_->send_salt.size());
+    OPENSSL_cleanse(impl_->recv_salt.data(), impl_->recv_salt.size());
+    impl_->peer_header.fill(0);
+    impl_->key_id = 0;
+    impl_->next_tx_id = 0;
+    impl_->highest_rx_id = 0;
+    impl_->window_lo = 0;
+    impl_->window_hi = 0;
+    impl_->initialized = false;
+}
+
+// ------------------------------------------------------------ Client KM2 ---
+
+int try_parse_client_km2(const std::vector<uint8_t>& buf, ClientKm2Parsed& out) {
+    if (buf.size() < 5) {
+        for (size_t i = 0; i < buf.size(); ++i) {
+            uint8_t exp = (i == 4) ? 2 : 0;
+            if (buf[i] != exp) return -1;
+        }
+        return 0;
+    }
+    if (buf[0] != 0 || buf[1] != 0 || buf[2] != 0 || buf[3] != 0 || buf[4] != 2) {
+        return -1;
+    }
+    if (buf.size() < 5 + 48 + 32 + 32) return 0;
+
+    std::memcpy(out.pre_master.data(), buf.data() + 5, 48);
+    std::memcpy(out.random1.data(), buf.data() + 53, 32);
+    std::memcpy(out.random2.data(), buf.data() + 85, 32);
+
+    size_t at = 117;
+    std::string* fields[4] = {&out.options, &out.username, &out.password, &out.peer_info};
+    for (int i = 0; i < 4; ++i) {
+        if (at + 2 > buf.size()) return 0;  // Wait for length prefix (including peer_info!)
+        uint16_t slen = static_cast<uint16_t>((uint16_t(buf[at]) << 8) | buf[at + 1]);
+        at += 2;
+        if (at + slen > buf.size()) return 0;  // Wait for full string bytes
+        if (slen > 0) {
+            if (buf[at + slen - 1] != 0) return -1;
+            fields[i]->assign(reinterpret_cast<const char*>(buf.data() + at), slen - 1);
+        } else {
+            fields[i]->clear();
+        }
+        at += slen;
+    }
+
+    out.consumed = at;
+    return 1;
+}
+
+// -------------------------------------------------- ReliableControlSender ---
+
+void ReliableControlSender::reset(uint8_t key_id) {
+    key_id_ = key_id & kKeyIdMask;
+    next_tx_id_ = 0;
+    queue_.clear();
+}
+
+uint32_t ReliableControlSender::enqueue(uint8_t opcode,
+                                        const std::vector<uint32_t>& initial_acks,
+                                        const uint8_t* payload,
+                                        size_t payload_len) {
+    Entry entry;
+    entry.opcode = opcode;
+    entry.message_id = next_tx_id_++;
+    entry.initial_acks = initial_acks;
+    if (payload != nullptr && payload_len > 0) {
+        entry.payload.assign(payload, payload + payload_len);
+    }
+    queue_.push_back(std::move(entry));
+    return queue_.back().message_id;
+}
+
+std::vector<uint8_t> ReliableControlSender::marshal_entry(
+    const Entry& entry,
+    bool include_acks,
+    const std::array<uint8_t, kSessionIdSize>& local_sid,
+    const std::array<uint8_t, kSessionIdSize>& remote_sid) const {
+    WireControlPacket pkt;
+    pkt.opcode = entry.opcode;
+    pkt.key_id = key_id_;
+    pkt.local_sid = local_sid;
+    if (include_acks && !entry.initial_acks.empty()) {
+        pkt.acks = entry.initial_acks;
+        pkt.ack_remote_sid = remote_sid;
+    }
+    pkt.message_id = entry.message_id;
+    pkt.payload = entry.payload;
+    return pkt.marshal();
+}
+
+void ReliableControlSender::collect_to_send(
+    std::chrono::steady_clock::time_point now,
+    const std::array<uint8_t, kSessionIdSize>& local_sid,
+    const std::array<uint8_t, kSessionIdSize>& remote_sid,
+    std::vector<std::vector<uint8_t>>& out_frames) {
+    size_t in_flight = in_flight_count();
+    for (auto& entry : queue_) {
+        if (in_flight >= kMaxInFlight) break;
+        if (entry.sent) continue;
+        entry.sent = true;
+        entry.last_sent_at = now;
+        entry.rto_ms = kInitialRtoMs;
+        entry.retries = 0;
+        out_frames.push_back(marshal_entry(entry, true, local_sid, remote_sid));
+        ++in_flight;
+    }
+}
+
+void ReliableControlSender::on_acks(const std::vector<uint32_t>& acks) {
+    if (acks.empty() || queue_.empty()) return;
+    for (uint32_t ack_id : acks) {
+        for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+            if (it->message_id == ack_id) {
+                queue_.erase(it);
+                break;
+            }
+        }
+    }
+}
+
+void ReliableControlSender::collect_retransmits(
+    std::chrono::steady_clock::time_point now,
+    const std::array<uint8_t, kSessionIdSize>& local_sid,
+    const std::array<uint8_t, kSessionIdSize>& remote_sid,
+    std::vector<std::vector<uint8_t>>& out_frames) {
+    for (auto& entry : queue_) {
+        if (!entry.sent) continue;
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           now - entry.last_sent_at)
+                           .count();
+        if (elapsed >= static_cast<int64_t>(entry.rto_ms)) {
+            entry.rto_ms = std::min(entry.rto_ms * 2, kMaxRtoMs);
+            entry.last_sent_at = now;
+            ++entry.retries;
+            bool include_acks = (entry.opcode == ControlHardResetServerV2 ||
+                                 entry.opcode == ControlSoftResetV1);
+            out_frames.push_back(marshal_entry(entry, include_acks, local_sid, remote_sid));
+        }
+    }
+}
+
+size_t ReliableControlSender::in_flight_count() const {
+    size_t n = 0;
+    for (const auto& entry : queue_) {
+        if (entry.sent) ++n;
+    }
+    return n;
+}
+
+size_t ReliableControlSender::pending_count() const {
+    size_t n = 0;
+    for (const auto& entry : queue_) {
+        if (!entry.sent) ++n;
+    }
+    return n;
+}
+
+bool ReliableControlSender::is_sent(uint32_t message_id) const {
+    for (const auto& entry : queue_) {
+        if (entry.message_id == message_id) {
+            return entry.sent;
+        }
+    }
+    // Already ACKed and removed from queue -> definitely sent.
+    return true;
 }
 
 }  // namespace kerlico::openvpn

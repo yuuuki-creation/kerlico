@@ -109,6 +109,19 @@ std::array<uint8_t, 32> mac1_key_for(const PublicKey& peer_static_public);
 std::array<uint8_t, 16> mac1(const std::array<uint8_t, 32>& mac1_key,
                              const uint8_t* message, size_t length);
 
+// Cookie / MAC2 helpers (WireGuard whitepaper §5.4.7).
+std::array<uint8_t, 32> cookie_key_for(const PublicKey& peer_static_public);
+std::array<uint8_t, 16> mac2(const std::array<uint8_t, 16>& cookie,
+                             const uint8_t* message, size_t length);
+void apply_mac2(std::vector<uint8_t>& handshake_wire,
+                const std::array<uint8_t, 16>& cookie);
+bool verify_mac2(const uint8_t* handshake_wire, size_t wire_len,
+                 const std::array<uint8_t, 16>& cookie);
+std::array<uint8_t, 16> compute_peer_cookie(const std::array<uint8_t, 32>& secret,
+                                            const uint8_t* addr_bytes,
+                                            size_t addr_len,
+                                            uint16_t port);
+
 // Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s protocol constants.
 std::array<uint8_t, 32> initial_chain_key();
 std::array<uint8_t, 32> initial_chain_hash();
@@ -117,8 +130,20 @@ std::array<uint8_t, 32> initial_chain_hash();
 
 constexpr size_t kInitiationSize = 148;
 constexpr size_t kResponseSize = 92;
+constexpr size_t kCookieReplySize = 64;
 constexpr size_t kTransportHeaderSize = 16;
 constexpr size_t kMinTransportSize = kTransportHeaderSize + kTagSize;
+
+// WireGuard session lifecycle constants (whitepaper §6.1-6.5).
+constexpr uint32_t kRekeyAfterTimeSec = 120;
+constexpr uint32_t kRejectAfterTimeSec = 180;
+constexpr uint32_t kZeroizeAfterTimeSec = kRejectAfterTimeSec * 3;  // 540s
+constexpr uint32_t kRekeyTimeoutSec = 5;
+constexpr uint32_t kRekeyMaxAgeSec = 165;
+constexpr uint32_t kKeepaliveTimeoutSec = 10;
+constexpr uint32_t kCookieLifetimeSec = 120;
+constexpr uint32_t kMinHandshakeIntervalMs = 20;
+constexpr uint64_t kRekeyAfterMessages = (1ULL << 60);
 
 struct MessageInitiation {
     uint32_t sender_index{};
@@ -146,6 +171,38 @@ struct MessageResponse {
                                                     size_t length);
 };
 
+struct MessageCookieReply {
+    uint32_t receiver_index{};
+    std::array<uint8_t, 24> nonce{};
+    std::array<uint8_t, 32> encrypted_cookie{};
+
+    std::vector<uint8_t> marshal() const;
+    static std::optional<MessageCookieReply> unmarshal(const uint8_t* data,
+                                                       size_t length);
+};
+
+// Creates a 64-byte Type 3 CookieReply using XChaCha20-Poly1305.
+std::optional<std::vector<uint8_t>> create_cookie_reply(
+    const PublicKey& responder_public,
+    uint32_t receiver_index,
+    const std::array<uint8_t, 16>& last_mac1,
+    const std::array<uint8_t, 16>& cookie);
+
+// Verifies and decrypts a 64-byte Type 3 CookieReply into a 16-byte cookie.
+std::optional<std::array<uint8_t, 16>> consume_cookie_reply(
+    const PublicKey& responder_public,
+    const std::array<uint8_t, 16>& last_mac1,
+    const uint8_t* reply_wire,
+    size_t reply_len,
+    uint32_t* out_receiver_index = nullptr);
+
+// Fast pre-DH check: validates Type 1 framing and MAC1 before doing X25519.
+bool verify_initiation_mac1(const PublicKey& responder_public,
+                            const uint8_t* init_wire,
+                            size_t init_len,
+                            uint32_t* out_sender_index = nullptr,
+                            std::array<uint8_t, 16>* out_mac1 = nullptr);
+
 struct TransportAead;
 
 // The transport keys derived at the end of the handshake.
@@ -158,6 +215,8 @@ struct TransportKeys {
 
     // Initializes cached BoringSSL EVP_AEAD_CTX instances for send_key and recv_key.
     bool init_aead();
+    // Securely zeroes key material and releases cached AEAD contexts.
+    void cleanse();
 };
 
 // Sliding 8128-packet anti-replay window matching Linux kernel wg & wireguard-go.
@@ -190,6 +249,7 @@ struct InitiatorHandshake {
     PrivateKey ephemeral_private{};
     std::array<uint8_t, 32> chaining_key{};
     std::array<uint8_t, 32> hash{};
+    std::array<uint8_t, 16> last_mac1{};
 };
 
 struct CompletedSession {
@@ -292,6 +352,8 @@ public:
     bool add_user(const WgPeerAccount& peer);
     bool remove_user(const std::string& email);
     uint16_t bound_port() const;
+    // Defaults to wg::kRejectAfterTimeSec (180s); exposed for deterministic expiry tests.
+    void set_reject_after_seconds_for_test(uint32_t seconds);
 
 private:
     struct Impl;

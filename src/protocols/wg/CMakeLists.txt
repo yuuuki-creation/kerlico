@@ -1,12 +1,11 @@
 add_library(kerlico-wg STATIC
   wg.cpp
-  ip_stack.cpp
   inbound.cpp
   landing.cpp
 )
 target_include_directories(kerlico-wg PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(kerlico-wg PUBLIC ${CMAKE_SOURCE_DIR}/third_party/boringssl/include)
-target_link_libraries(kerlico-wg PUBLIC kerlico-outbound PRIVATE kerlico-crypto)
+target_link_libraries(kerlico-wg PUBLIC kerlico-outbound kerlico-ipstack PRIVATE kerlico-crypto)
 
 add_executable(wg_tests tests/wg.cpp)
 target_link_libraries(wg_tests PRIVATE kerlico-wg kerlico-crypto)

@@ -9,6 +9,7 @@
 #include "../dns/dns.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -65,6 +66,18 @@ public:
     virtual int splice_write_fd() const { return -1; }
     // Reports the dial result to the client protocol before copying starts.
     virtual void report_connect(bool ok) { (void)ok; }
+    // Returns true if the protocol requires a connect-accepted reply before
+    // the client will send initial payload bytes (e.g. SOCKS5 CONNECT).
+    virtual bool needs_connect_reply_before_sniff() const { return false; }
+    // Timed read used by protocol sniffing (timeout_ms > 0).
+    // Returns >0 bytes read, 0 on EOF, -1 on timeout (no data available yet),
+    // or -2 when unimplemented (caller falls back to fd poll or mock read).
+    virtual int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) {
+        (void)buffer;
+        (void)capacity;
+        (void)timeout_ms;
+        return -2;
+    }
 };
 
 /// One flow handed from an inbound node to the outbound module.
@@ -120,6 +133,16 @@ public:
     void set_dns(std::shared_ptr<DnsResolver> resolver);
     std::shared_ptr<DnsResolver> dns() const;
 
+    // --- post-rule private-IP guard (docs/project.md §2.3 & §4.2) ---
+    // When enabled, private/loopback/link-local destinations routed to Landing
+    // or Warp are overridden to the matching Native exit. Defaults to false on
+    // bare Outbound instances so loopback landing unit tests remain unaffected.
+    void set_bypass_private_ip(bool enabled);
+    bool bypass_private_ip() const;
+
+    // --- UDP session stickiness TTL (docs/project.md §3.3 & §4.3, default 300s) ---
+    void set_udp_session_ttl(std::chrono::milliseconds ttl);
+
     // --- per-node routing registration ---
     void set_node_route(const std::string& node_tag, NodeRoute route);
     std::optional<NodeRoute> get_node_route(const std::string& node_tag) const;
@@ -159,11 +182,22 @@ private:
                      const DnsResolver& resolver,
                      std::optional<ResolvedAddresses>& resolved_cache,
                      std::optional<std::string>& landing_name) const;
+    bool try_sniff_flow(Handoff& flow, bool& connect_already_reported,
+                        std::optional<std::string>& rule_host) const;
     bool dial_native(const Destination& destination, Handoff& flow, Exit exit,
                      TrafficCounters& counters, const DnsResolver& resolver,
-                     std::optional<ResolvedAddresses>& resolved_cache) const;
+                     std::optional<ResolvedAddresses>& resolved_cache,
+                     bool connect_already_reported) const;
     bool dial_landing(const LandingSelection& selection, Handoff& flow, TrafficCounters& counters,
-                      Stats& stats, const Destination& destination) const;
+                      Stats& stats, const Destination& destination,
+                      bool connect_already_reported,
+                      std::string* chosen_endpoint_out = nullptr) const;
+
+    struct UdpSessionEntry {
+        Exit exit{Exit::NativeV4};
+        std::optional<std::string> pinned_landing_endpoint;
+        std::chrono::steady_clock::time_point last_used;
+    };
 
     mutable std::mutex dns_mutex_;
     std::shared_ptr<DnsResolver> dns_;
@@ -175,6 +209,11 @@ private:
     std::map<std::string, LandingEndpoint> endpoints_;
     std::map<std::string, LandingPolicy> policies_;
     std::optional<std::string> default_policy_;
+
+    std::atomic<bool> bypass_private_ip_{false};
+    std::atomic<int64_t> udp_session_ttl_ms_{300'000};
+    mutable std::mutex udp_sessions_mutex_;
+    mutable std::unordered_map<std::string, UdpSessionEntry> udp_sessions_;
 };
 
 }  // namespace kerlico

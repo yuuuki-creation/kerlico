@@ -324,7 +324,8 @@ int main() {
     }
     udp_stream.reset();
 
-    // 3. Unreachable TCP port on server side -> `report_connect(false)` -> inner RST|ACK -> nullptr!
+    // 3. Unreachable TCP port on server side -> 3-way handshake completes at userspace stack,
+    //    then `Outbound` dial fails -> `report_connect(false)` -> inner RST|ACK -> OpenError!
     int closed_probe = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in csin{};
     csin.sin_family = AF_INET;
@@ -337,7 +338,17 @@ int main() {
     ::close(closed_probe);
 
     auto refused_tcp = land_fn(Destination{"127.0.0.1", closed_port, Transport::Tcp});
-    assert(refused_tcp == nullptr);
+    if (refused_tcp != nullptr) {
+        bool saw_rst = false;
+        try {
+            uint8_t dummy[16];
+            size_t r = refused_tcp->read(dummy, sizeof(dummy));
+            (void)r;
+        } catch (const OpenError&) {
+            saw_rst = true;
+        }
+        assert(saw_rst);
+    }
 
     // 4. ICMPv4 Echo Request over raw WireGuard session -> ICMPv4 Echo Reply!
     {
@@ -458,6 +469,204 @@ int main() {
             }
             assert(std::memcmp(buf6, msg6.data(), msg6.size()) == 0);
         }
+    }
+
+    // 8. WgInbound session expiry check (REJECT_AFTER_TIME, tested with 1s override).
+    {
+        auto [exp_srv_priv, exp_srv_pub] = make_wg_keypair();
+        auto [exp_cli_priv, exp_cli_pub] = make_wg_keypair();
+        Outbound exp_ob;
+        Stats exp_st;
+        WgInbound exp_wg("wg-exp", exp_ob, exp_st);
+        exp_wg.set_reject_after_seconds_for_test(1);
+        assert(exp_wg.add_user(WgPeerAccount{"exp@kerlico", exp_cli_pub, "", {"10.66.0.11/32"}}));
+        assert(exp_wg.listen("127.0.0.1", 0, exp_srv_priv, 1380));
+
+        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(fd >= 0);
+        timeval tv{0, 250000};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        addr.sin_port = htons(exp_wg.bound_port());
+
+        wg::PrivateKey c_priv{*wg::parse_key_b64(exp_cli_priv)};
+        wg::PublicKey s_pub{*wg::parse_key_b64(exp_srv_pub)};
+        wg::InitiatorHandshake hs{};
+        auto init_pkt = wg::initiate_handshake(c_priv, s_pub, {}, 0x5555, hs);
+        assert(init_pkt.has_value());
+        assert(::sendto(fd, init_pkt->data(), init_pkt->size(), 0,
+                        reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
+               static_cast<ssize_t>(init_pkt->size()));
+
+        uint8_t rbuf[512];
+        ssize_t rn = ::recv(fd, rbuf, sizeof(rbuf), 0);
+        assert(rn == static_cast<ssize_t>(wg::kResponseSize));
+        auto sess = wg::complete_handshake(hs, rbuf, static_cast<size_t>(rn));
+        assert(sess.has_value());
+
+        // Build ICMPv4 Echo Request (10.66.0.11 -> 10.66.0.1).
+        auto make_icmp_ping = []() {
+            std::vector<uint8_t> icmp_ip = {
+                0x45, 0x00, 0x00, 0x1c, 0x00, 0x01, 0x40, 0x00, 0x40, 0x01,
+                0x00, 0x00, 10,   66,   0,    11,   10,   66,   0,    1,
+                0x08, 0x00, 0xf7, 0xfc, 0x00, 0x01, 0x00, 0x02};
+            uint32_t sum = 0;
+            for (size_t i = 0; i < 20; i += 2) sum += (uint32_t(icmp_ip[i]) << 8) | icmp_ip[i + 1];
+            while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+            uint16_t cs = static_cast<uint16_t>(~sum & 0xFFFFu);
+            icmp_ip[10] = static_cast<uint8_t>(cs >> 8);
+            icmp_ip[11] = static_cast<uint8_t>(cs & 0xFFu);
+            return icmp_ip;
+        };
+        auto ping1 = make_icmp_ping();
+        auto t4_1 = wg::seal_transport_packet(sess->peer_index, sess->keys,
+                                              ping1.data(), ping1.size(), 1380);
+        assert(t4_1.has_value());
+        assert(::sendto(fd, t4_1->data(), t4_1->size(), 0,
+                        reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
+               static_cast<ssize_t>(t4_1->size()));
+        rn = ::recv(fd, rbuf, sizeof(rbuf), 0);
+        assert(rn >= static_cast<ssize_t>(wg::kMinTransportSize));
+
+        // Wait past expiry (1.1s) -> session must reject further Type 4 traffic!
+        std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+        auto t4_2 = wg::seal_transport_packet(sess->peer_index, sess->keys,
+                                              ping1.data(), ping1.size(), 1380);
+        assert(t4_2.has_value());
+        assert(::sendto(fd, t4_2->data(), t4_2->size(), 0,
+                        reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
+               static_cast<ssize_t>(t4_2->size()));
+        rn = ::recv(fd, rbuf, sizeof(rbuf), 0);
+        assert(rn < 0);  // Timed out because expired session dropped the packet!
+        ::close(fd);
+    }
+
+    // 9. WgLanding Type 1 server-initiated rekey & dual keyslot (active + previous) decrypt!
+    {
+        auto [mock_srv_priv_b64, mock_srv_pub_b64] = make_wg_keypair();
+        auto [mock_cli_priv_b64, mock_cli_pub_b64] = make_wg_keypair();
+        wg::PrivateKey mock_srv_priv{*wg::parse_key_b64(mock_srv_priv_b64)};
+        wg::PublicKey mock_srv_pub{*wg::parse_key_b64(mock_srv_pub_b64)};
+        wg::PublicKey mock_cli_pub{*wg::parse_key_b64(mock_cli_pub_b64)};
+
+        int srv_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(srv_fd >= 0);
+        timeval tv{2, 0};
+        ::setsockopt(srv_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in ssin{};
+        ssin.sin_family = AF_INET;
+        ::inet_pton(AF_INET, "127.0.0.1", &ssin.sin_addr);
+        ssin.sin_port = 0;
+        assert(::bind(srv_fd, reinterpret_cast<sockaddr*>(&ssin), sizeof(ssin)) == 0);
+        socklen_t slen = sizeof(ssin);
+        assert(::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&ssin), &slen) == 0);
+        uint16_t mock_port = ntohs(ssin.sin_port);
+
+        WgLandingConfig rcfg;
+        rcfg.address = "127.0.0.1";
+        rcfg.port = mock_port;
+        rcfg.private_key = mock_cli_priv_b64;
+        rcfg.peer_public_key = mock_srv_pub_b64;
+        rcfg.local_ipv4 = "10.66.0.20";
+        rcfg.mtu = 1380;
+        auto rland = make_wg_landing(rcfg);
+
+        std::shared_ptr<InboundStream> udp_s;
+        std::thread dialer([&]() {
+            udp_s = rland(Destination{"198.51.100.1", 5353, Transport::Udp});
+            assert(udp_s != nullptr);
+            const char* req = "probe";
+            assert(udp_s->write(reinterpret_cast<const uint8_t*>(req), 5) == 5);
+        });
+
+        // Step A: Receive WgLanding's Type 1, respond with Type 2 -> sess1.
+        uint8_t buf[2048];
+        sockaddr_in cli_ep{};
+        socklen_t cli_ep_len = sizeof(cli_ep);
+        ssize_t n = ::recvfrom(srv_fd, buf, sizeof(buf), 0,
+                               reinterpret_cast<sockaddr*>(&cli_ep), &cli_ep_len);
+        assert(n == static_cast<ssize_t>(wg::kInitiationSize));
+        auto parsed1 = wg::verify_and_extract_peer(mock_srv_priv, mock_srv_pub, buf,
+                                                   static_cast<size_t>(n));
+        assert(parsed1.has_value() && parsed1->initiator_static == mock_cli_pub);
+        auto acc1 = wg::respond_handshake(mock_srv_priv, *parsed1, {}, std::nullopt, 0x1001);
+        assert(acc1.has_value());
+        assert(::sendto(srv_fd, acc1->response_wire.data(), acc1->response_wire.size(), 0,
+                        reinterpret_cast<sockaddr*>(&cli_ep), cli_ep_len) ==
+               static_cast<ssize_t>(acc1->response_wire.size()));
+
+        dialer.join();
+
+        // Drain confirming keepalive + first UDP datagram to learn WgLanding's ephemeral UDP port.
+        wg::ReplayWindow srv_rw1{};
+        uint16_t cli_udp_port = 0;
+        std::vector<uint8_t> dec;
+        for (int tries = 0; tries < 5 && cli_udp_port == 0; ++tries) {
+            n = ::recvfrom(srv_fd, buf, sizeof(buf), 0,
+                           reinterpret_cast<sockaddr*>(&cli_ep), &cli_ep_len);
+            assert(n >= static_cast<ssize_t>(wg::kMinTransportSize));
+            assert(wg::open_transport_packet(acc1->session.local_index, acc1->session.keys,
+                                             srv_rw1, buf, static_cast<size_t>(n), dec));
+            if (dec.size() >= 28) {
+                cli_udp_port = static_cast<uint16_t>((uint16_t(dec[20]) << 8) | dec[21]);
+            }
+        }
+        assert(cli_udp_port != 0);
+
+        // Step B: Server initiates Type 1 rekey handshake to WgLanding!
+        wg::InitiatorHandshake srv_hs2{};
+        auto init2 = wg::initiate_handshake(mock_srv_priv, mock_cli_pub, {}, 0x2002, srv_hs2);
+        assert(init2.has_value());
+        assert(::sendto(srv_fd, init2->data(), init2->size(), 0,
+                        reinterpret_cast<sockaddr*>(&cli_ep), cli_ep_len) ==
+               static_cast<ssize_t>(init2->size()));
+
+        // Receive WgLanding's Type 2 response and complete sess2!
+        n = ::recvfrom(srv_fd, buf, sizeof(buf), 0, nullptr, nullptr);
+        assert(n == static_cast<ssize_t>(wg::kResponseSize));
+        auto sess2 = wg::complete_handshake(srv_hs2, buf, static_cast<size_t>(n));
+        assert(sess2.has_value());
+
+        auto srv_ip = *wg::stack::IpAddr::parse("198.51.100.1");
+        auto cli_ip = *wg::stack::IpAddr::parse("10.66.0.20");
+
+        // Step C: Send Type 4 under NEW sess2 (promotes pending -> active, active -> previous).
+        const char* msg_new = "rekey-new-key";
+        auto udp_new = wg::stack::build_udp_ip_packet(
+            srv_ip, 5353, cli_ip, cli_udp_port,
+            reinterpret_cast<const uint8_t*>(msg_new), std::strlen(msg_new), 10);
+        auto t4_new = wg::seal_transport_packet(sess2->peer_index, sess2->keys,
+                                                udp_new.data(), udp_new.size(), 1380);
+        assert(t4_new.has_value());
+        assert(::sendto(srv_fd, t4_new->data(), t4_new->size(), 0,
+                        reinterpret_cast<sockaddr*>(&cli_ep), cli_ep_len) ==
+               static_cast<ssize_t>(t4_new->size()));
+
+        uint8_t rdat[64];
+        size_t rlen = udp_s->read(rdat, sizeof(rdat));
+        assert(rlen == std::strlen(msg_new));
+        assert(std::memcmp(rdat, msg_new, rlen) == 0);
+
+        // Step D: Send an in-flight Type 4 under OLD sess1 (must still decrypt via `previous` slot!).
+        const char* msg_old = "inflight-old-key";
+        auto udp_old = wg::stack::build_udp_ip_packet(
+            srv_ip, 5353, cli_ip, cli_udp_port,
+            reinterpret_cast<const uint8_t*>(msg_old), std::strlen(msg_old), 11);
+        auto t4_old = wg::seal_transport_packet(acc1->session.peer_index, acc1->session.keys,
+                                                udp_old.data(), udp_old.size(), 1380);
+        assert(t4_old.has_value());
+        assert(::sendto(srv_fd, t4_old->data(), t4_old->size(), 0,
+                        reinterpret_cast<sockaddr*>(&cli_ep), cli_ep_len) ==
+               static_cast<ssize_t>(t4_old->size()));
+
+        rlen = udp_s->read(rdat, sizeof(rdat));
+        assert(rlen == std::strlen(msg_old));
+        assert(std::memcmp(rdat, msg_old, rlen) == 0);
+
+        udp_s.reset();
+        ::close(srv_fd);
     }
 
     std::printf("wireguard inbound + landing end-to-end tests ok\n");

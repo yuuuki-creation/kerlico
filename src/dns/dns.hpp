@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -112,30 +113,49 @@ struct DnsConfig {
     std::vector<std::string> lookup(const std::string& host) const;
 };
 
-/// Bidirectional FakeDNS pool (198.18.0.0/15 for IPv4, fc00::/18 for IPv6).
+/// Bidirectional FakeDNS pool (198.18.0.0/15 for IPv4, fc00::/18 for IPv6)
+/// with LRU eviction so active connections' FakeIPs are not overwritten.
 class FakeDnsPool {
 public:
-    FakeDnsPool();
+    explicit FakeDnsPool(uint32_t max_entries = 16384);
 
     std::string allocate_v4(const std::string& domain);
     std::string allocate_v6(const std::string& domain);
     std::optional<std::string> restore(const std::string& ip_literal) const;
 
+    // Returns true iff `ip_literal` is a valid IPv4 in 198.18.0.0/15 or IPv6 in fc00::/18.
+    static bool is_in_fake_pool(const std::string& ip_literal);
+
 private:
+    struct Entry {
+        std::string domain;
+        std::string ip;
+    };
+    struct FamilyPool {
+        uint32_t next_offset{1};
+        std::list<Entry> lru;  // front = most recently used, back = least recently used
+        std::unordered_map<std::string, std::list<Entry>::iterator> by_domain;
+        std::unordered_map<std::string, std::list<Entry>::iterator> by_ip;
+    };
+
     mutable std::mutex mutex_;
-    uint32_t next_v4_{1};  // offset into 198.18.0.0/15 (1 .. 131070)
-    uint32_t next_v6_{1};  // offset into fc00::/18
-    std::unordered_map<std::string, std::string> domain_to_v4_;
-    std::unordered_map<std::string, std::string> domain_to_v6_;
-    std::unordered_map<std::string, std::string> ip_to_domain_;
+    uint32_t max_entries_{16384};
+    mutable FamilyPool v4_pool_;
+    mutable FamilyPool v6_pool_;
 };
 
 /// Thread-safe DNS resolver shared across nodes via Outbound (and DNS listener).
 class DnsResolver {
 public:
+    struct ListenerAnswer {
+        std::vector<std::string> addresses;
+        uint8_t rcode{0};  // 0=NOERROR, 2=SERVFAIL, 3=NXDOMAIN
+    };
+
     explicit DnsResolver(DnsConfig config = {});
 
     const DnsConfig& config() const { return config_; }
+    bool fake_enabled() const { return config_.fakedns; }
 
     void set_exchange_fn(DnsExchangeFn fn);
 
@@ -143,6 +163,10 @@ public:
     // filtered by `strategy_override` (or config_.strategy when nullopt).
     ResolvedAddresses resolve(const std::string& host,
                               std::optional<QueryStrategy> strategy_override = std::nullopt) const;
+
+    // Resolves a single DNS listener question (honoring `hosts` before FakeDNS
+    // and reporting SERVFAIL/NXDOMAIN accurately).
+    ListenerAnswer resolve_for_listener(const std::string& qname, uint16_t qtype) const;
 
     // Flat address list (IPv4 first, then IPv6).
     std::vector<std::string> lookup(const std::string& host) const;
@@ -165,11 +189,11 @@ private:
 
     struct CacheEntry {
         std::vector<std::string> addresses;
+        uint8_t rcode{0};
         std::chrono::steady_clock::time_point expires_at;
     };
     mutable std::mutex cache_mutex_;
     mutable std::unordered_map<std::string, CacheEntry> cache_;
-    mutable std::atomic<uint16_t> next_id_{1};
 
     mutable FakeDnsPool fake_pool_;
 };

@@ -32,9 +32,11 @@
 #include <atomic>
 #undef NDEBUG
 #include <cassert>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <map>
 #include <mutex>
@@ -437,6 +439,21 @@ public:
                 std::string ip_str = (sp == std::string::npos) ? rest : rest.substr(0, sp);
                 auto parsed_ip = openvpn::stack::IpAddr::parse(ip_str);
                 if (parsed_ip) assigned_ip_ = *parsed_ip;
+            } else if (opt.rfind("ifconfig-ipv6 ", 0) == 0) {
+                std::string rest = opt.substr(14);
+                auto sp = rest.find(' ');
+                std::string left = (sp == std::string::npos) ? rest : rest.substr(0, sp);
+                auto slash = left.find('/');
+                std::string ip6_str = (slash == std::string::npos) ? left : left.substr(0, slash);
+                if (auto ip6 = openvpn::stack::IpAddr::parse(ip6_str); ip6 && ip6->is_v6()) {
+                    assigned_ipv6_ = *ip6;
+                }
+                if (sp != std::string::npos) {
+                    if (auto gw6 = openvpn::stack::IpAddr::parse(rest.substr(sp + 1));
+                        gw6 && gw6->is_v6()) {
+                        gateway_ipv6_ = *gw6;
+                    }
+                }
             } else if (opt.rfind("route-gateway ", 0) == 0) {
                 auto gw = openvpn::stack::IpAddr::parse(opt.substr(14));
                 if (gw) gateway_ip_ = *gw;
@@ -454,6 +471,8 @@ public:
         }
         if (!assigned_ip_.valid()) return false;
         used_ekm_ = got_ekm;
+        negotiated_cipher_ = negotiated_cipher;
+        peer_id_ = peer_id;
 
         std::array<uint8_t, 256> key_mat{};
         if (got_ekm) {
@@ -468,8 +487,13 @@ public:
                 pre_master, cli_r1, srv_r1, cli_r2, srv_r2, client_sid_, server_sid_);
         }
 
-        if (!data_cipher_.init(negotiated_cipher, key_mat, /*is_server=*/false, 0, peer_id)) {
+        auto init_cipher = std::make_shared<openvpn::DataChannelCipher>();
+        if (!init_cipher->init(negotiated_cipher, key_mat, /*is_server=*/false, 0, peer_id)) {
             return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(tx_mutex_);
+            data_cipher_ = std::move(init_cipher);
         }
 
         // Start background `P_DATA_V2` pump + client user-space IP stack!
@@ -523,8 +547,259 @@ public:
 
     const openvpn::stack::IpAddr& assigned_ip() const { return assigned_ip_; }
     const openvpn::stack::IpAddr& gateway_ip() const { return gateway_ip_; }
+    const openvpn::stack::IpAddr& assigned_ipv6() const { return assigned_ipv6_; }
+    const openvpn::stack::IpAddr& gateway_ipv6() const { return gateway_ipv6_; }
     bool used_ekm() const { return used_ekm_; }
     bool disconnected() const { return peer_closed_.load(std::memory_order_acquire); }
+
+    // Performs a live `P_CONTROL_SOFT_RESET_V1` key renegotiation to `new_key_id`
+    // while `data_loop()` keeps pumping active inner TCP/UDP flows!
+    bool renegotiate_soft_reset(uint8_t new_key_id) {
+        if (!ctx_ || fd_ < 0 || new_key_id == 0 || new_key_id > 7) return false;
+        SSL* r_ssl = SSL_new(ctx_);
+        BIO* r_rbio = BIO_new(BIO_s_mem());
+        BIO* r_wbio = BIO_new(BIO_s_mem());
+        if (!r_ssl || !r_rbio || !r_wbio) {
+            if (r_rbio) BIO_free(r_rbio);
+            if (r_wbio) BIO_free(r_wbio);
+            if (r_ssl) SSL_free(r_ssl);
+            return false;
+        }
+        SSL_set_bio(r_ssl, r_rbio, r_wbio);
+        SSL_set_connect_state(r_ssl);
+
+        struct Guard {
+            SSL* s;
+            ~Guard() {
+                if (s) SSL_free(s);
+                ERR_clear_error();
+            }
+        } guard{r_ssl};
+
+        uint32_t r_tx_id = 0;
+        uint32_t r_rx_id = 1;
+        std::map<uint32_t, std::vector<uint8_t>> r_reordered;
+        std::vector<uint8_t> r_plain;
+
+        auto send_r_ctrl = [&](uint8_t op, const std::vector<uint32_t>& acks,
+                               const uint8_t* payload, size_t plen) -> bool {
+            openvpn::WireControlPacket p;
+            p.opcode = op;
+            p.key_id = new_key_id;
+            p.local_sid = client_sid_;
+            p.acks = acks;
+            if (!acks.empty()) p.ack_remote_sid = server_sid_;
+            if (op != openvpn::AckV1) {
+                p.message_id = r_tx_id++;
+                if (plen > 0 && payload != nullptr) {
+                    p.payload.assign(payload, payload + plen);
+                }
+            }
+            auto m = p.marshal();
+            return send_raw(m.data(), m.size());
+        };
+
+        auto flush_r_wbio = [&]() -> bool {
+            uint8_t buf[1000];
+            for (;;) {
+                int n = BIO_read(r_wbio, buf, sizeof(buf));
+                if (n <= 0) break;
+                if (!send_r_ctrl(openvpn::ControlV1, {}, buf, static_cast<size_t>(n))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        auto pop_r_ctrl = [&](int timeout_ms) -> std::optional<openvpn::WireControlPacket> {
+            std::unique_lock<std::mutex> lk(reneg_mu_);
+            bool ok = reneg_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
+                return !reneg_rx_.empty() || peer_closed_.load(std::memory_order_acquire);
+            });
+            if (!ok || reneg_rx_.empty()) return std::nullopt;
+            auto pkt = std::move(reneg_rx_.front());
+            reneg_rx_.pop_front();
+            return pkt;
+        };
+
+        auto pump_r_once = [&]() -> bool {
+            auto pkt = pop_r_ctrl(3000);
+            if (!pkt.has_value()) return false;
+            if (pkt->key_id != new_key_id) return true;
+            if (pkt->opcode == openvpn::ControlSoftResetV1 && pkt->message_id == 0) {
+                return send_r_ctrl(openvpn::AckV1, {0}, nullptr, 0);
+            }
+            if (pkt->opcode == openvpn::ControlV1 && pkt->message_id.has_value()) {
+                uint32_t mid = *pkt->message_id;
+                if (!send_r_ctrl(openvpn::AckV1, {mid}, nullptr, 0)) return false;
+                if (mid >= r_rx_id) {
+                    r_reordered[mid] = std::move(pkt->payload);
+                }
+                for (;;) {
+                    auto it = r_reordered.find(r_rx_id);
+                    if (it == r_reordered.end()) break;
+                    if (!it->second.empty()) {
+                        BIO_write(r_rbio, it->second.data(),
+                                  static_cast<int>(it->second.size()));
+                    }
+                    r_reordered.erase(it);
+                    ++r_rx_id;
+                }
+            }
+            return true;
+        };
+
+        // 1. Send P_CONTROL_SOFT_RESET_V1 (key_id = new_key_id, msg_id = 0)
+        if (!send_r_ctrl(openvpn::ControlSoftResetV1, {}, nullptr, 0)) return false;
+
+        // Wait for server P_CONTROL_SOFT_RESET_V1
+        bool got_srv_reset = false;
+        for (int tries = 0; tries < 20 && !got_srv_reset; ++tries) {
+            auto pkt = pop_r_ctrl(3000);
+            if (!pkt.has_value()) return false;
+            if (pkt->key_id == new_key_id && pkt->opcode == openvpn::ControlSoftResetV1) {
+                if (!send_r_ctrl(openvpn::AckV1, {0}, nullptr, 0)) return false;
+                got_srv_reset = true;
+            }
+        }
+        if (!got_srv_reset) return false;
+
+        // 2. Fresh TLS handshake on key_id = new_key_id
+        for (;;) {
+            int rc = SSL_do_handshake(r_ssl);
+            if (!flush_r_wbio()) return false;
+            if (rc == 1) break;
+            int err = SSL_get_error(r_ssl, rc);
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return false;
+            if (!pump_r_once()) return false;
+        }
+
+        // 3. Exchange key_method 2 on key_id = new_key_id
+        std::array<uint8_t, 48> pre_master{};
+        std::array<uint8_t, 32> cli_r1{}, cli_r2{};
+        assert(RAND_bytes(pre_master.data(), pre_master.size()) == 1);
+        assert(RAND_bytes(cli_r1.data(), cli_r1.size()) == 1);
+        assert(RAND_bytes(cli_r2.data(), cli_r2.size()) == 1);
+
+        std::vector<uint8_t> km2;
+        km2.insert(km2.end(), {0, 0, 0, 0, 2});
+        km2.insert(km2.end(), pre_master.begin(), pre_master.end());
+        km2.insert(km2.end(), cli_r1.begin(), cli_r1.end());
+        km2.insert(km2.end(), cli_r2.begin(), cli_r2.end());
+        write_km2_str(km2, "V4,dev-type tun,link-mtu 1549,tun-mtu 1400,proto TCPv4_CLIENT,cipher " +
+                               cipher_pref_ + ",auth SHA1,keysize 256,key-method 2,tls-client");
+        km2.insert(km2.end(), {0, 0, 0, 0});
+        std::string peer_info = std::string("IV_VER=2.6.12\nIV_PROTO=") +
+                                (advertise_ekm_ ? "10" : "2") +
+                                "\nIV_CIPHERS=" + cipher_pref_ + "\n";
+        write_km2_str(km2, peer_info);
+
+        size_t off = 0;
+        while (off < km2.size()) {
+            int w = SSL_write(r_ssl, km2.data() + off, static_cast<int>(km2.size() - off));
+            if (w <= 0) return false;
+            off += static_cast<size_t>(w);
+        }
+        if (!flush_r_wbio()) return false;
+
+        // Read server km2 block
+        std::array<uint8_t, 32> srv_r1{}, srv_r2{};
+        for (;;) {
+            uint8_t pbuf[2048];
+            for (;;) {
+                int rn = SSL_read(r_ssl, pbuf, sizeof(pbuf));
+                if (rn <= 0) break;
+                r_plain.insert(r_plain.end(), pbuf, pbuf + rn);
+            }
+            if (r_plain.size() >= 69) {
+                size_t at = 69;
+                bool complete = true;
+                for (int i = 0; i < 4; ++i) {
+                    if (at + 2 > r_plain.size()) {
+                        complete = false;
+                        break;
+                    }
+                    uint16_t slen = static_cast<uint16_t>((uint16_t(r_plain[at]) << 8) |
+                                                          r_plain[at + 1]);
+                    at += 2;
+                    if (at + slen > r_plain.size()) {
+                        complete = false;
+                        break;
+                    }
+                    at += slen;
+                }
+                if (complete) {
+                    std::memcpy(srv_r1.data(), r_plain.data() + 5, 32);
+                    std::memcpy(srv_r2.data(), r_plain.data() + 37, 32);
+                    break;
+                }
+            }
+            if (!pump_r_once()) return false;
+        }
+
+        // 4. Derive and install new key_id data cipher (demoting old cipher to lame_duck).
+        std::array<uint8_t, 256> key_mat{};
+        if (used_ekm_) {
+            static const char* kLabel = "EXPORTER-OpenVPN-datakeys";
+            if (SSL_export_keying_material(r_ssl, key_mat.data(), key_mat.size(),
+                                           kLabel, std::strlen(kLabel),
+                                           nullptr, 0, 0) != 1) {
+                return false;
+            }
+        } else {
+            key_mat = openvpn::derive_keys_openvpn_prf(
+                pre_master, cli_r1, srv_r1, cli_r2, srv_r2, client_sid_, server_sid_);
+        }
+        auto next_cipher = std::make_shared<openvpn::DataChannelCipher>();
+        if (!next_cipher->init(negotiated_cipher_, key_mat, /*is_server=*/false,
+                               new_key_id, peer_id_)) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(tx_mutex_);
+            lame_duck_cipher_ = std::move(data_cipher_);
+            data_cipher_ = std::move(next_cipher);
+        }
+        return true;
+    }
+
+    // Sends an ICMPv6 Echo Request from `src_v6` to `dst_v6` and waits briefly for Echo Reply.
+    bool ping_ipv6(const openvpn::stack::IpAddr& src_v6,
+                   const openvpn::stack::IpAddr& dst_v6,
+                   int wait_ms = 250) {
+        if (!src_v6.is_v6() || !dst_v6.is_v6()) return false;
+        icmpv6_replied_.store(false);
+        std::vector<uint8_t> pkt(48, 0);
+        pkt[0] = 0x60;
+        pkt[4] = 0;
+        pkt[5] = 8;   // payload len = 8
+        pkt[6] = 58;  // ICMPv6
+        pkt[7] = 64;
+        std::memcpy(pkt.data() + 8, src_v6.bytes.data(), 16);
+        std::memcpy(pkt.data() + 24, dst_v6.bytes.data(), 16);
+        pkt[40] = 128;  // Echo Request
+        pkt[41] = 0;
+        pkt[44] = 0xAB;
+        pkt[45] = 0xCD;
+        pkt[46] = 0x00;
+        pkt[47] = 0x01;
+
+        uint32_t sum = 58u + 8u;
+        for (size_t i = 8; i < 40; i += 2) sum += (uint32_t(pkt[i]) << 8) | pkt[i + 1];
+        for (size_t i = 40; i < 48; i += 2) sum += (uint32_t(pkt[i]) << 8) | pkt[i + 1];
+        while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+        uint16_t cs = static_cast<uint16_t>(~sum & 0xFFFFu);
+        pkt[42] = static_cast<uint8_t>(cs >> 8);
+        pkt[43] = static_cast<uint8_t>(cs & 0xFFu);
+
+        send_data_ip_packet(pkt);
+        int steps = std::max(1, wait_ms / 15);
+        for (int i = 0; i < steps; ++i) {
+            if (icmpv6_replied_.load()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        return false;
+    }
 
     std::shared_ptr<openvpn::stack::TunnelStream> dial_tcp(const std::string& dst_ip,
                                                            uint16_t dst_port,
@@ -705,7 +980,8 @@ private:
 
     void send_data_ip_packet(const std::vector<uint8_t>& ip_pkt) {
         std::lock_guard<std::mutex> lock(tx_mutex_);
-        auto sealed = data_cipher_.seal(ip_pkt.data(), ip_pkt.size());
+        if (!data_cipher_) return;
+        auto sealed = data_cipher_->seal(ip_pkt.data(), ip_pkt.size());
         if (!sealed.has_value()) return;
         auto framed = openvpn::frame_tcp_packet(sealed->data(), sealed->size());
         size_t sent = 0;
@@ -738,6 +1014,7 @@ private:
                 ssize_t n = ::recv(fd_, chunk, sizeof(chunk), 0);
                 if (n <= 0) {
                     peer_closed_.store(true, std::memory_order_release);
+                    reneg_cv_.notify_all();
                     break;
                 }
                 rx_stream_.insert(rx_stream_.end(), chunk, chunk + n);
@@ -749,8 +1026,16 @@ private:
                                  rx_stream_.begin() + static_cast<ptrdiff_t>(off));
                 for (const auto& f : *frames) {
                     if (f.empty()) continue;
-                    if ((f[0] >> openvpn::kOpcodeShift) == openvpn::DataV2) {
-                        auto plain = data_cipher_.open(f.data(), f.size());
+                    uint8_t op = f[0] >> openvpn::kOpcodeShift;
+                    if (op == openvpn::DataV2) {
+                        std::optional<std::vector<uint8_t>> plain;
+                        {
+                            std::lock_guard<std::mutex> lock(tx_mutex_);
+                            if (data_cipher_) plain = data_cipher_->open(f.data(), f.size());
+                            if (!plain.has_value() && lame_duck_cipher_) {
+                                plain = lame_duck_cipher_->open(f.data(), f.size());
+                            }
+                        }
                         if (!plain.has_value() || plain->empty()) continue;
                         if (plain->size() == openvpn::kOpenVpnPingBytes.size() &&
                             std::memcmp(plain->data(), openvpn::kOpenVpnPingBytes.data(), 16) == 0) {
@@ -761,7 +1046,19 @@ private:
                             icmp_replied_.store(true);
                             continue;
                         }
+                        if (plain->size() >= 48 && ((*plain)[0] >> 4) == 6 &&
+                            (*plain)[6] == 58 && (*plain)[40] == 129) {
+                            icmpv6_replied_.store(true);
+                            continue;
+                        }
                         stack_->receive_ip_packet(0, plain->data(), plain->size());
+                    } else {
+                        auto ctrl = openvpn::WireControlPacket::unmarshal(f.data(), f.size());
+                        if (ctrl.has_value()) {
+                            std::lock_guard<std::mutex> lk(reneg_mu_);
+                            reneg_rx_.push_back(std::move(*ctrl));
+                            reneg_cv_.notify_all();
+                        }
                     }
                 }
             }
@@ -798,14 +1095,23 @@ private:
 
     openvpn::stack::IpAddr assigned_ip_{};
     openvpn::stack::IpAddr gateway_ip_{};
+    openvpn::stack::IpAddr assigned_ipv6_{};
+    openvpn::stack::IpAddr gateway_ipv6_{};
     bool used_ekm_{false};
+    openvpn::DataCipherKind negotiated_cipher_{openvpn::DataCipherKind::Aes256Gcm};
+    uint32_t peer_id_{0};
 
     std::mutex tx_mutex_;
-    openvpn::DataChannelCipher data_cipher_;
+    std::shared_ptr<openvpn::DataChannelCipher> data_cipher_;
+    std::shared_ptr<openvpn::DataChannelCipher> lame_duck_cipher_;
+    std::mutex reneg_mu_;
+    std::condition_variable reneg_cv_;
+    std::deque<openvpn::WireControlPacket> reneg_rx_;
     std::unique_ptr<openvpn::stack::UserSpaceStack> stack_;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> peer_closed_{false};
     std::atomic<bool> icmp_replied_{false};
+    std::atomic<bool> icmpv6_replied_{false};
     std::thread bg_thread_;
 };
 
@@ -953,6 +1259,103 @@ int main() {
         SimulatedOpenVpn2Client bob_again(ca->cert_pem, bob_cert->cert_pem,
                                           bob_cert->key_pem);
         assert(!bob_again.connect_and_handshake(ovpn_port));
+    }
+
+    // 6. P_CONTROL_SOFT_RESET_V1 (key_id = 1) renegotiation keeping active TCP flow alive!
+    {
+        SimulatedOpenVpn2Client alice_reneg(ca->cert_pem, alice_cert->cert_pem,
+                                            alice_cert->key_pem, /*advertise_ekm=*/true,
+                                            "AES-256-GCM");
+        assert(alice_reneg.connect_and_handshake(ovpn_port));
+
+        auto live_tcp = alice_reneg.dial_tcp("127.0.0.1", tcp_echo.port());
+        assert(live_tcp != nullptr);
+
+        // Exchange data on initial key_id = 0.
+        std::string before_msg = "before-soft-reset-key0";
+        assert(live_tcp->write(reinterpret_cast<const uint8_t*>(before_msg.data()),
+                               before_msg.size()) == before_msg.size());
+        uint8_t rbuf[128];
+        size_t got = 0;
+        while (got < before_msg.size()) {
+            size_t r = live_tcp->read(rbuf + got, before_msg.size() - got);
+            assert(r > 0);
+            got += r;
+        }
+        assert(std::memcmp(rbuf, before_msg.data(), before_msg.size()) == 0);
+
+        // Trigger 1-hour soft-reset key renegotiation to key_id = 1 while TCP flow stays open!
+        assert(alice_reneg.renegotiate_soft_reset(1));
+
+        // Continue exchanging data over the EXACT SAME TCP flow under rotated key_id = 1!
+        std::string after_msg = "after-soft-reset-key1-uninterrupted";
+        assert(live_tcp->write(reinterpret_cast<const uint8_t*>(after_msg.data()),
+                               after_msg.size()) == after_msg.size());
+        got = 0;
+        while (got < after_msg.size()) {
+            size_t r = live_tcp->read(rbuf + got, after_msg.size() - got);
+            assert(r > 0);
+            got += r;
+        }
+        assert(std::memcmp(rbuf, after_msg.data(), after_msg.size()) == 0);
+
+        // On IPv4-only server (no subnet_v6), spoofed inner IPv6 packets MUST be dropped!
+        auto spoof_src = *openvpn::stack::IpAddr::parse("fd08::99");
+        auto spoof_dst = *openvpn::stack::IpAddr::parse("fd08::1");
+        assert(!alice_reneg.ping_ipv6(spoof_src, spoof_dst, 120));
+    }
+
+    // 7. IPv6 source-IP anti-spoofing with dual-stack OpenVPN subnet_v6 configured.
+    {
+        Outbound ob6;
+        Stats st6;
+        OpenVpnInbound ovpn6("ovpn6-in", ob6, st6);
+        assert(ovpn6.add_user(OpenVpnAccount{"alice@kerlico", "alice.ovpn"}));
+        OpenVpnServerConfig cfg6 = cfg;
+        cfg6.subnet_v6 = "fd08::/64";
+        assert(ovpn6.listen("127.0.0.1", 0, cfg6));
+
+        SimulatedOpenVpn2Client alice6(ca->cert_pem, alice_cert->cert_pem,
+                                       alice_cert->key_pem, true, "AES-256-GCM");
+        assert(alice6.connect_and_handshake(ovpn6.bound_port()));
+        assert(alice6.assigned_ipv6().is_v6());
+        assert(alice6.gateway_ipv6().is_v6());
+
+        // Spoofed IPv6 source address MUST be dropped!
+        auto spoof_v6 = *openvpn::stack::IpAddr::parse("fd08::9999");
+        assert(!alice6.ping_ipv6(spoof_v6, alice6.gateway_ipv6(), 120));
+
+        // Legitimate assigned IPv6 source address MUST succeed!
+        assert(alice6.ping_ipv6(alice6.assigned_ipv6(), alice6.gateway_ipv6(), 500));
+    }
+
+    // 8. Unsupported `P_CONTROL_V2` opcode is rejected immediately (no 25s hang).
+    {
+        int raw = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(raw >= 0);
+        timeval tv{1, 0};
+        ::setsockopt(raw, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        ::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr);
+        sin.sin_port = htons(ovpn_port);
+        assert(::connect(raw, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+
+        std::vector<uint8_t> bad_body(14, 0);
+        bad_body[0] = static_cast<uint8_t>(openvpn::ControlV2 << openvpn::kOpcodeShift);
+        auto framed = openvpn::frame_tcp_packet(bad_body.data(), bad_body.size());
+        assert(::send(raw, framed.data(), framed.size(), 0) ==
+               static_cast<ssize_t>(framed.size()));
+
+        uint8_t probe[16];
+        auto t0 = std::chrono::steady_clock::now();
+        ssize_t n = ::recv(raw, probe, sizeof(probe), 0);
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        assert(n == 0);
+        assert(elapsed_ms < 500);
+        ::close(raw);
     }
 
     std::printf("openvpn 2.x tcp inbound end-to-end tests ok\n");

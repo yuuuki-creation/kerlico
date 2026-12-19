@@ -16,8 +16,10 @@
 #include "../../outbound/outbound.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -153,9 +155,92 @@ public:
     bool open(const uint8_t* frame, size_t frame_len, std::vector<uint8_t>& out_plain);
     std::optional<std::vector<uint8_t>> open(const uint8_t* frame, size_t frame_len);
 
+    bool initialized() const;
+    uint8_t key_id() const;
+    void reset();
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+};
+
+// Parsed client `key_method 2` control-channel block.
+struct ClientKm2Parsed {
+    std::array<uint8_t, 48> pre_master{};
+    std::array<uint8_t, 32> random1{};
+    std::array<uint8_t, 32> random2{};
+    std::string options;
+    std::string username;
+    std::string password;
+    std::string peer_info;
+    size_t consumed{0};
+};
+
+// Incremental parser for client `key_method 2`:
+// Returns 1 on complete parse (including the 4th `peer_info` string),
+// 0 if more TLS plaintext bytes are needed, or -1 on protocol error.
+int try_parse_client_km2(const std::vector<uint8_t>& buf, ClientKm2Parsed& out);
+
+// Reliable control-channel sliding-window sender (`<= 8` unacked frames in flight,
+// matching OpenVPN's `RELIABLE_ACK_SIZE = 8`, with 2s exponential retransmission backoff).
+class ReliableControlSender {
+public:
+    static constexpr size_t kMaxInFlight = kReliableAckSize;
+    static constexpr int kInitialRtoMs = 2000;
+    static constexpr int kMaxRtoMs = 16000;
+
+    explicit ReliableControlSender(uint8_t key_id = 0) : key_id_(key_id & kKeyIdMask) {}
+
+    void reset(uint8_t key_id = 0);
+    uint8_t key_id() const { return key_id_; }
+
+    // Queues a reliable control packet (assigns next `message_id`). Returns assigned id.
+    uint32_t enqueue(uint8_t opcode,
+                     const std::vector<uint32_t>& initial_acks,
+                     const uint8_t* payload,
+                     size_t payload_len);
+
+    // Emits marshaled control frames up to `kMaxInFlight` unacked in flight.
+    void collect_to_send(std::chrono::steady_clock::time_point now,
+                         const std::array<uint8_t, kSessionIdSize>& local_sid,
+                         const std::array<uint8_t, kSessionIdSize>& remote_sid,
+                         std::vector<std::vector<uint8_t>>& out_frames);
+
+    // Processes received ACK message IDs, retiring acknowledged frames from the window.
+    void on_acks(const std::vector<uint32_t>& acks);
+
+    // Emits marshaled retransmissions for in-flight frames whose RTO has elapsed.
+    void collect_retransmits(std::chrono::steady_clock::time_point now,
+                             const std::array<uint8_t, kSessionIdSize>& local_sid,
+                             const std::array<uint8_t, kSessionIdSize>& remote_sid,
+                             std::vector<std::vector<uint8_t>>& out_frames);
+
+    size_t in_flight_count() const;
+    size_t pending_count() const;
+    size_t total_unacked() const { return queue_.size(); }
+    bool is_sent(uint32_t message_id) const;
+
+private:
+    struct Entry {
+        uint8_t opcode{ControlV1};
+        uint32_t message_id{0};
+        std::vector<uint32_t> initial_acks;
+        std::vector<uint8_t> payload;
+        bool sent{false};
+        std::chrono::steady_clock::time_point last_sent_at{};
+        int rto_ms{kInitialRtoMs};
+        int retries{0};
+    };
+
+    std::vector<uint8_t> marshal_entry(
+        const Entry& entry,
+        bool include_acks,
+        const std::array<uint8_t, kSessionIdSize>& local_sid,
+        const std::array<uint8_t, kSessionIdSize>& remote_sid) const;
+
+    uint8_t key_id_{0};
+    uint32_t next_tx_id_{0};
+    std::deque<Entry> queue_;
 };
 
 }  // namespace kerlico::openvpn
@@ -173,6 +258,7 @@ struct OpenVpnServerConfig {
     std::string key_pem;
     std::string subnet_v4{"10.8.0.0/24"}; // server=.1, clients=.2..
     uint16_t mtu{1400};
+    std::string subnet_v6{};             // optional IPv6 tunnel subnet, e.g. "fd08::/64"
 };
 
 class OpenVpnInbound {

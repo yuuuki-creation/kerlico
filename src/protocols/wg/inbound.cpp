@@ -1,11 +1,13 @@
 #include "wg.hpp"
 #include "ip_stack.hpp"
 
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
@@ -50,14 +52,56 @@ void set_udp_socket_buffers(int fd) {
     }
 }
 
+void clear_udp_socket_error(int fd) {
+    int so_err = 0;
+    socklen_t err_len = sizeof(so_err);
+    (void)::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len);
+#ifdef __linux__
+    uint8_t err_buf[256];
+    while (::recv(fd, err_buf, sizeof(err_buf), MSG_ERRQUEUE | MSG_DONTWAIT) > 0) {}
+#endif
+}
+
+std::array<uint8_t, 16> cookie_for_sockaddr(const std::array<uint8_t, 32>& secret,
+                                            const sockaddr_storage& ss) {
+    if (ss.ss_family == AF_INET) {
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+        return wg::compute_peer_cookie(secret,
+                                       reinterpret_cast<const uint8_t*>(&sin->sin_addr), 4,
+                                       ntohs(sin->sin_port));
+    }
+    if (ss.ss_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+        return wg::compute_peer_cookie(secret,
+                                       reinterpret_cast<const uint8_t*>(&sin6->sin6_addr), 16,
+                                       ntohs(sin6->sin6_port));
+    }
+    return {};
+}
+
 }  // namespace
 
 struct WgInbound::Impl {
+    static constexpr uint32_t kUnderLoadHandshakesPerSec = 64;
+
     struct PeerSession {
         uint32_t local_index{0};
         uint32_t peer_index{0};
         wg::TransportKeys keys{};
         wg::ReplayWindow replay{};
+        std::chrono::steady_clock::time_point created_at{std::chrono::steady_clock::now()};
+
+        bool is_expired(std::chrono::steady_clock::time_point now, uint32_t reject_sec) const {
+            return (now - created_at) >= std::chrono::seconds(reject_sec);
+        }
+
+        bool should_zeroize(std::chrono::steady_clock::time_point now, uint32_t reject_sec) const {
+            return (now - created_at) >= std::chrono::seconds(static_cast<uint64_t>(reject_sec) * 3);
+        }
+
+        void cleanse() {
+            keys.cleanse();
+        }
     };
 
     struct PeerEntry {
@@ -68,6 +112,8 @@ struct WgInbound::Impl {
         bool enforce_allowed_ips{false};
         std::vector<wg::stack::IpCidr> allowed_cidrs;
         std::optional<std::array<uint8_t, 12>> last_tai64n;
+        bool has_handshake_time{false};
+        std::chrono::steady_clock::time_point last_handshake_at{};
 
         bool has_endpoint{false};
         sockaddr_storage endpoint{};
@@ -87,10 +133,16 @@ struct WgInbound::Impl {
     int wake_pipe_[2]{-1, -1};
     uint16_t bound_port_{0};
     uint16_t mtu_{1420};
+    std::atomic<uint32_t> reject_after_sec_{wg::kRejectAfterTimeSec};
 
     bool has_server_key_{false};
     wg::PrivateKey server_private_{};
     wg::PublicKey server_public_{};
+
+    std::array<uint8_t, 32> cookie_secret_{};
+    std::chrono::steady_clock::time_point cookie_secret_rotated_at_{std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point hs_window_start_{std::chrono::steady_clock::now()};
+    uint32_t hs_window_count_{0};
 
     std::mutex peers_mutex_;
     uint64_t next_peer_id_{1};
@@ -102,15 +154,9 @@ struct WgInbound::Impl {
         sessions_by_index_;
 
     std::unique_ptr<wg::stack::UserSpaceStack> stack_;
+    wg::stack::WorkerReaper worker_reaper_;
     std::atomic<bool> stopping_{false};
     std::thread serve_thread_;
-
-    struct WorkerTracker {
-        std::mutex mutex;
-        std::condition_variable cv;
-        size_t active_tcp{0};
-    };
-    std::shared_ptr<WorkerTracker> tracker_{std::make_shared<WorkerTracker>()};
 
     Impl(std::string tag, Outbound& outbound, Stats& stats)
         : tag_(std::move(tag)), outbound_(outbound), stats_(stats) {
@@ -118,6 +164,7 @@ struct WgInbound::Impl {
         if (RAND_bytes(reinterpret_cast<uint8_t*>(&seed), sizeof(seed)) == 1 && seed != 0) {
             next_session_index_ = seed;
         }
+        (void)RAND_bytes(cookie_secret_.data(), cookie_secret_.size());
         stack_ = std::make_unique<wg::stack::UserSpaceStack>(
             mtu_,
             [this](uint64_t peer_id, std::vector<uint8_t> ip_pkt) {
@@ -145,6 +192,7 @@ struct WgInbound::Impl {
         if (!stopping_.compare_exchange_strong(expected, true)) {
             return;
         }
+        worker_reaper_.begin_shutdown();
         wake();
         if (serve_thread_.joinable()) {
             serve_thread_.join();
@@ -152,11 +200,22 @@ struct WgInbound::Impl {
         if (stack_) {
             stack_->close_all();
         }
+        worker_reaper_.join_all();
         {
-            std::unique_lock<std::mutex> lock(tracker_->mutex);
-            tracker_->cv.wait_for(lock, std::chrono::milliseconds(500),
-                                  [&] { return tracker_->active_tcp == 0; });
+            std::lock_guard<std::mutex> lock(peers_mutex_);
+            for (auto& [email, peer] : peers_by_email_) {
+                (void)email;
+                if (peer->active_session) peer->active_session->cleanse();
+                if (peer->pending_session) peer->pending_session->cleanse();
+                if (peer->previous_session) peer->previous_session->cleanse();
+                peer->active_session.reset();
+                peer->pending_session.reset();
+                peer->previous_session.reset();
+            }
+            sessions_by_index_.clear();
         }
+        OPENSSL_cleanse(server_private_.bytes.data(), server_private_.bytes.size());
+        OPENSSL_cleanse(cookie_secret_.data(), cookie_secret_.size());
         if (udp_fd_ >= 0) {
             ::close(udp_fd_);
             udp_fd_ = -1;
@@ -345,12 +404,18 @@ struct WgInbound::Impl {
 
             if (peer->active_session) {
                 sessions_by_index_.erase(peer->active_session->local_index);
+                peer->active_session->cleanse();
+                peer->active_session.reset();
             }
             if (peer->pending_session) {
                 sessions_by_index_.erase(peer->pending_session->local_index);
+                peer->pending_session->cleanse();
+                peer->pending_session.reset();
             }
             if (peer->previous_session) {
                 sessions_by_index_.erase(peer->previous_session->local_index);
+                peer->previous_session->cleanse();
+                peer->previous_session.reset();
             }
             peers_by_pubkey_.erase(peer->public_key);
             peers_by_id_.erase(peer->peer_id);
@@ -360,6 +425,24 @@ struct WgInbound::Impl {
             stack_->remove_peer(removed_peer_id);
         }
         return true;
+    }
+
+    void maintain_sessions(std::chrono::steady_clock::time_point now) {
+        const uint32_t reject_sec = reject_after_sec_.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(peers_mutex_);
+        auto zeroize_if_old = [&](std::shared_ptr<PeerSession>& slot) {
+            if (slot && slot->should_zeroize(now, reject_sec)) {
+                sessions_by_index_.erase(slot->local_index);
+                slot->cleanse();
+                slot.reset();
+            }
+        };
+        for (auto& [email, peer] : peers_by_email_) {
+            (void)email;
+            zeroize_if_old(peer->active_session);
+            zeroize_if_old(peer->pending_session);
+            zeroize_if_old(peer->previous_session);
+        }
     }
 
     void serve_loop() {
@@ -386,6 +469,7 @@ struct WgInbound::Impl {
         std::vector<uint8_t> buffer(65'536);
 #endif
         auto last_tick = std::chrono::steady_clock::now();
+        auto last_maint = last_tick;
 
         while (!stopping_.load(std::memory_order_relaxed)) {
             pollfd pfds[2]{};
@@ -401,6 +485,11 @@ struct WgInbound::Impl {
                 uint8_t drain[64];
                 while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
                 if (stopping_.load(std::memory_order_relaxed)) break;
+            }
+
+            if (rc > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                clear_udp_socket_error(udp_fd_);
+                if (pfds[0].revents & POLLNVAL) break;
             }
 
             if (rc > 0 && (pfds[0].revents & POLLIN)) {
@@ -439,6 +528,11 @@ struct WgInbound::Impl {
                 last_tick = now;
                 stack_->tick();
             }
+            if (now - last_maint >= std::chrono::seconds(1)) {
+                last_maint = now;
+                maintain_sessions(now);
+                worker_reaper_.reap_finished();
+            }
         }
     }
 
@@ -456,6 +550,37 @@ struct WgInbound::Impl {
 
     void handle_handshake_initiation(const uint8_t* data, size_t len,
                                      const sockaddr_storage& from, socklen_t from_len) {
+        // 1. Validate MAC1 before any X25519 or CookieReply emission (whitepaper §5.4.7).
+        uint32_t sender_idx = 0;
+        std::array<uint8_t, 16> msg_mac1{};
+        if (!wg::verify_initiation_mac1(server_public_, data, len, &sender_idx, &msg_mac1)) {
+            return;
+        }
+
+        // 2. Under-load CookieReply (Type 3) / MAC2 verification.
+        auto now = std::chrono::steady_clock::now();
+        if (now - cookie_secret_rotated_at_ >= std::chrono::seconds(wg::kCookieLifetimeSec)) {
+            (void)RAND_bytes(cookie_secret_.data(), cookie_secret_.size());
+            cookie_secret_rotated_at_ = now;
+        }
+        if (now - hs_window_start_ >= std::chrono::seconds(1)) {
+            hs_window_start_ = now;
+            hs_window_count_ = 0;
+        }
+        ++hs_window_count_;
+        if (hs_window_count_ > kUnderLoadHandshakesPerSec) {
+            auto expected_cookie = cookie_for_sockaddr(cookie_secret_, from);
+            if (!wg::verify_mac2(data, len, expected_cookie)) {
+                auto cookie_wire = wg::create_cookie_reply(
+                    server_public_, sender_idx, msg_mac1, expected_cookie);
+                if (cookie_wire.has_value() && udp_fd_ >= 0) {
+                    (void)::sendto(udp_fd_, cookie_wire->data(), cookie_wire->size(), 0,
+                                   reinterpret_cast<const sockaddr*>(&from), from_len);
+                }
+                return;
+            }
+        }
+
         auto parsed = wg::verify_and_extract_peer(server_private_, server_public_, data, len);
         if (!parsed.has_value()) return;
 
@@ -468,6 +593,14 @@ struct WgInbound::Impl {
                 return;
             }
             auto& peer = it->second;
+
+            // Per-peer handshake rate limit (20ms minimum interval) to prevent handshake flood CPU DoS.
+            if (peer->has_handshake_time &&
+                (now - peer->last_handshake_at) <
+                    std::chrono::milliseconds(wg::kMinHandshakeIntervalMs)) {
+                return;
+            }
+
             uint32_t local_idx = allocate_session_index_locked();
             auto accepted = wg::respond_handshake(server_private_, *parsed,
                                                   peer->psk, peer->last_tai64n,
@@ -475,23 +608,23 @@ struct WgInbound::Impl {
             if (!accepted.has_value()) return;
 
             peer->last_tai64n = accepted->tai64n;
-            peer->endpoint = from;
-            peer->endpoint_len = from_len;
-            peer->has_endpoint = true;
+            peer->last_handshake_at = now;
+            peer->has_handshake_time = true;
 
             auto new_sess = std::make_shared<PeerSession>();
             new_sess->local_index = accepted->session.local_index;
             new_sess->peer_index = accepted->session.peer_index;
             new_sess->keys = std::move(accepted->session.keys);
+            new_sess->created_at = now;
 
-            // Retire any stale pending session before installing the new one.
+            // Retire any stale unconfirmed pending session before installing the new one.
+            // Do NOT activate `active_session` until the peer sends its first authenticated
+            // Type 4 packet (matching subsequent rekeys and preventing spoofed activation).
             if (peer->pending_session) {
                 sessions_by_index_.erase(peer->pending_session->local_index);
+                peer->pending_session->cleanse();
             }
             peer->pending_session = new_sess;
-            if (!peer->active_session) {
-                peer->active_session = new_sess;
-            }
             sessions_by_index_[new_sess->local_index] = {peer, new_sess};
             response_wire = std::move(accepted->response_wire);
         }
@@ -507,6 +640,8 @@ struct WgInbound::Impl {
                                std::vector<uint8_t>& rx_plain_buf) {
         uint32_t receiver_idx = uint32_t(data[4]) | (uint32_t(data[5]) << 8) |
                                 (uint32_t(data[6]) << 16) | (uint32_t(data[7]) << 24);
+        const auto now = std::chrono::steady_clock::now();
+        const uint32_t reject_sec = reject_after_sec_.load(std::memory_order_relaxed);
 
         uint64_t peer_id = 0;
         {
@@ -516,6 +651,7 @@ struct WgInbound::Impl {
             PeerEntry* peer = it->second.first.get();
             PeerSession* sess = it->second.second.get();
             if (peer->revoked.load(std::memory_order_acquire)) return;
+            if (sess->is_expired(now, reject_sec)) return;
 
             if (!wg::open_transport_packet(receiver_idx, sess->keys, sess->replay,
                                            data, len, rx_plain_buf)) {
@@ -527,6 +663,7 @@ struct WgInbound::Impl {
                 auto confirmed = peer->pending_session;
                 if (peer->previous_session && peer->previous_session != peer->active_session) {
                     sessions_by_index_.erase(peer->previous_session->local_index);
+                    peer->previous_session->cleanse();
                 }
                 if (peer->active_session && peer->active_session != confirmed) {
                     peer->previous_session = std::move(peer->active_session);
@@ -571,6 +708,8 @@ struct WgInbound::Impl {
             tx_wire_buf.reserve(2048);
         }
 
+        const auto now = std::chrono::steady_clock::now();
+        const uint32_t reject_sec = reject_after_sec_.load(std::memory_order_relaxed);
         bool ok = false;
         sockaddr_storage dst_ep{};
         socklen_t dst_len = 0;
@@ -580,7 +719,8 @@ struct WgInbound::Impl {
             if (it == peers_by_id_.end()) return;
             auto& peer = it->second;
             if (peer->revoked.load(std::memory_order_acquire) ||
-                !peer->has_endpoint || !peer->active_session) {
+                !peer->has_endpoint || !peer->active_session ||
+                peer->active_session->is_expired(now, reject_sec)) {
                 return;
             }
             ok = wg::seal_transport_packet_into(peer->active_session->peer_index,
@@ -620,39 +760,24 @@ struct WgInbound::Impl {
             email = peer_ref->email;
         }
 
-        bool is_tcp = (dest.transport == Transport::Tcp);
-        auto tracker = tracker_;
-        if (is_tcp) {
-            std::lock_guard<std::mutex> lock(tracker->mutex);
-            if (stopping_.load(std::memory_order_relaxed)) {
-                stream->abort();
-                return;
-            }
-            ++tracker->active_tcp;
-        }
-
         Outbound* ob = &outbound_;
         Stats* st = &stats_;
         std::string node_tag = tag_;
-        std::thread([ob, st, node_tag = std::move(node_tag), tracker, is_tcp,
-                     peer_ref = std::move(peer_ref), email = std::move(email),
-                     dest = std::move(dest), stream = std::move(stream)]() mutable {
-            if (!peer_ref->revoked.load(std::memory_order_acquire)) {
-                Handoff flow{std::move(node_tag), std::move(email), std::move(dest), stream};
-                ob->dispatch_node(std::move(flow), *st);
-                stream->finish_downlink();
-            } else {
-                stream->abort();
-            }
-
-            if (is_tcp) {
-                std::lock_guard<std::mutex> lock(tracker->mutex);
-                --tracker->active_tcp;
-                if (tracker->active_tcp == 0) {
-                    tracker->cv.notify_all();
+        bool spawned = worker_reaper_.spawn(
+            [ob, st, node_tag = std::move(node_tag),
+             peer_ref = std::move(peer_ref), email = std::move(email),
+             dest = std::move(dest), stream]() mutable {
+                if (!peer_ref->revoked.load(std::memory_order_acquire)) {
+                    Handoff flow{std::move(node_tag), std::move(email), std::move(dest), stream};
+                    ob->dispatch_node(std::move(flow), *st);
+                    stream->finish_downlink();
+                } else {
+                    stream->abort();
                 }
-            }
-        }).detach();
+            });
+        if (!spawned) {
+            stream->abort();
+        }
     }
 };
 
@@ -676,6 +801,10 @@ bool WgInbound::remove_user(const std::string& email) {
 
 uint16_t WgInbound::bound_port() const {
     return impl_->bound_port_;
+}
+
+void WgInbound::set_reject_after_seconds_for_test(uint32_t seconds) {
+    impl_->reject_after_sec_.store(std::max<uint32_t>(1u, seconds), std::memory_order_relaxed);
 }
 
 }  // namespace kerlico

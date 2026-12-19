@@ -287,6 +287,149 @@ int main() {
         listener.stop();
     }
 
+    // 6. Random TXID (non-sequential), CNAME loop failover (not cached as NODATA).
+    {
+        std::vector<uint16_t> seen_ids;
+        auto cfg = DnsConfig::parse(R"({
+          "queryStrategy": "UseIPv4",
+          "servers": [
+            { "address": "198.51.100.1", "port": 53 },
+            { "address": "198.51.100.2", "port": 53 }
+          ]
+        })", error);
+        assert(cfg.has_value());
+        DnsResolver resolver(*cfg);
+        resolver.set_exchange_fn(
+            [&](const DnsUpstream& up, Transport, const uint8_t* query,
+                size_t len) -> std::optional<std::vector<uint8_t>> {
+                assert(len >= 12);
+                uint16_t qid = static_cast<uint16_t>((uint16_t(query[0]) << 8) | query[1]);
+                seen_ids.push_back(qid);
+
+                // Find end of first question.
+                size_t pos = 12;
+                while (pos < len && query[pos] != 0) pos += 1 + query[pos];
+                size_t qend = pos + 5;
+
+                if (up.address == "198.51.100.1") {
+                    // Return a CNAME self-loop (owner == target == question name).
+                    std::vector<uint8_t> resp;
+                    resp.push_back(query[0]);
+                    resp.push_back(query[1]);
+                    resp.insert(resp.end(), {0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0});
+                    resp.insert(resp.end(), query + 12, query + qend);
+                    // Answer: CNAME pointing to 0xC00C (self-loop!)
+                    resp.insert(resp.end(),
+                                {0xC0, 0x0C, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xC0, 0x0C});
+                    return resp;
+                }
+                // Second upstream returns a valid A record.
+                std::vector<uint8_t> resp;
+                resp.push_back(query[0]);
+                resp.push_back(query[1]);
+                resp.insert(resp.end(), {0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0});
+                resp.insert(resp.end(), query + 12, query + qend);
+                resp.insert(resp.end(),
+                            {0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 99});
+                return resp;
+            });
+
+        // Must fail over past the CNAME self-loop on upstream 1 to upstream 2.
+        auto res = resolver.resolve("loop.example.test");
+        assert(res.v4.size() == 1 && res.v4[0] == "203.0.113.99");
+        assert(seen_ids.size() == 2);
+
+        // Query 10 more unique names and verify TXIDs are not sequential 1, 2, 3...
+        for (int i = 0; i < 10; ++i) {
+            auto r = resolver.resolve("rand" + std::to_string(i) + ".example.test");
+            assert(r.v4.size() == 1);
+        }
+        bool all_sequential = true;
+        for (size_t i = 1; i < seen_ids.size(); ++i) {
+            if (static_cast<uint16_t>(seen_ids[i - 1] + 1) != seen_ids[i]) {
+                all_sequential = false;
+                break;
+            }
+        }
+        assert(!all_sequential);
+    }
+
+    // 7. DnsListener: EDNS0 OPT RR echo, SERVFAIL on all upstreams failing,
+    //    and FakeDNS `hosts` precedence + LRU eviction.
+    {
+        // 7a. FakeDNS hosts precedence + EDNS0 OPT RR echo.
+        auto cfg = DnsConfig::parse(R"({
+          "fakedns": true,
+          "hosts": { "static.test": "10.0.0.9" }
+        })", error);
+        assert(cfg.has_value());
+        auto resolver = std::make_shared<DnsResolver>(*cfg);
+        DnsListener listener(resolver);
+        assert(listener.start("127.0.0.1", 0));
+        uint16_t lport = listener.bound_udp_port();
+
+        // Query static.test with EDNS0=true: must return 10.0.0.9 (not FakeIP) AND echo OPT RR.
+        auto q_edns = dns_wire::build_query(0x2345, "static.test", dns_wire::kTypeA, true);
+        assert(q_edns.has_value());
+        auto r_edns = dns_wire::native_exchange("127.0.0.1", lport, Transport::Udp,
+                                                q_edns->data(), q_edns->size());
+        assert(r_edns.has_value() && r_edns->size() >= 12);
+        // ARCOUNT must be 1 (EDNS0 OPT RR included).
+        uint16_t arcount = static_cast<uint16_t>((uint16_t((*r_edns)[10]) << 8) | (*r_edns)[11]);
+        assert(arcount == 1);
+        auto p_edns = dns_wire::parse_response(r_edns->data(), r_edns->size(), 0x2345,
+                                               "static.test", dns_wire::kTypeA);
+        assert(p_edns.has_value() && p_edns->rcode == 0 && p_edns->addresses.size() == 1 &&
+               p_edns->addresses[0] == "10.0.0.9");
+
+        // Query without EDNS0: ARCOUNT must be 0.
+        auto q_noedns = dns_wire::build_query(0x2346, "static.test", dns_wire::kTypeA, false);
+        assert(q_noedns.has_value());
+        auto r_noedns = dns_wire::native_exchange("127.0.0.1", lport, Transport::Udp,
+                                                  q_noedns->data(), q_noedns->size());
+        assert(r_noedns.has_value() && r_noedns->size() >= 12);
+        uint16_t arcount0 =
+            static_cast<uint16_t>((uint16_t((*r_noedns)[10]) << 8) | (*r_noedns)[11]);
+        assert(arcount0 == 0);
+        listener.stop();
+
+        // 7b. SERVFAIL (RCODE = 2) when all configured upstreams fail.
+        auto fail_cfg = DnsConfig::parse(R"({
+          "servers": [{ "address": "198.51.100.254", "port": 53 }]
+        })", error);
+        assert(fail_cfg.has_value());
+        auto fail_resolver = std::make_shared<DnsResolver>(*fail_cfg);
+        fail_resolver->set_exchange_fn(
+            [](const DnsUpstream&, Transport, const uint8_t*, size_t) {
+                return std::optional<std::vector<uint8_t>>{};
+            });
+        DnsListener fail_listener(fail_resolver);
+        assert(fail_listener.start("127.0.0.1", 0));
+        auto q_sf = dns_wire::build_query(0x3456, "down.example.test", dns_wire::kTypeA, true);
+        assert(q_sf.has_value());
+        auto r_sf = dns_wire::native_exchange("127.0.0.1", fail_listener.bound_udp_port(),
+                                              Transport::Udp, q_sf->data(), q_sf->size());
+        assert(r_sf.has_value());
+        auto p_sf = dns_wire::parse_response(r_sf->data(), r_sf->size(), 0x3456,
+                                             "down.example.test", dns_wire::kTypeA);
+        assert(p_sf.has_value() && p_sf->rcode == 2 && p_sf->addresses.empty());
+        fail_listener.stop();
+
+        // 7c. FakeDNS LRU eviction preserves recently-used FakeIPs.
+        FakeDnsPool lru_pool(/*max_entries=*/2);
+        std::string ip_a = lru_pool.allocate_v4("a.lru.test");
+        std::string ip_b = lru_pool.allocate_v4("b.lru.test");
+        assert(FakeDnsPool::is_in_fake_pool(ip_a));
+        assert(FakeDnsPool::is_in_fake_pool(ip_b));
+        assert(!FakeDnsPool::is_in_fake_pool("203.0.113.1"));
+        // Touch a.lru.test via restore() so b.lru.test becomes the LRU victim.
+        assert(lru_pool.restore(ip_a) == std::string("a.lru.test"));
+        std::string ip_c = lru_pool.allocate_v4("c.lru.test");
+        assert(ip_c == ip_b);  // Evicted B, not A!
+        assert(lru_pool.restore(ip_a) == std::string("a.lru.test"));
+        assert(lru_pool.restore(ip_c) == std::string("c.lru.test"));
+    }
+
     std::printf("dns tests ok\n");
     return 0;
 }

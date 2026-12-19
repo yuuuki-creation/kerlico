@@ -454,6 +454,10 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         dns_listener_ = std::move(listener);
     }
 
+    // 1b. Enforce built-in post-rule private/loopback IP bypass in production Server
+    //     (docs/project.md §2.3 & §4.2: private/loopback IP literals never leak to landings).
+    outbound_.set_bypass_private_ip(true);
+
     // 2. Register per-node routing & default DNS invocation before starting nodes.
     for (const auto& node : config.nodes) {
         NodeRoute route;

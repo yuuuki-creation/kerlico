@@ -1,11 +1,10 @@
 add_library(kerlico-openvpn STATIC
   openvpn.cpp
-  ip_stack.cpp
   inbound.cpp
 )
 target_include_directories(kerlico-openvpn PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(kerlico-openvpn PUBLIC ${CMAKE_SOURCE_DIR}/third_party/boringssl/include)
-target_link_libraries(kerlico-openvpn PUBLIC kerlico-outbound PRIVATE kerlico-ssl kerlico-crypto)
+target_link_libraries(kerlico-openvpn PUBLIC kerlico-outbound kerlico-ipstack PRIVATE kerlico-ssl kerlico-crypto)
 
 add_executable(openvpn_tests tests/openvpn.cpp)
 target_link_libraries(openvpn_tests PRIVATE kerlico-openvpn kerlico-ssl kerlico-crypto)

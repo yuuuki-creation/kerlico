@@ -9,11 +9,14 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <optional>
+#include <poll.h>
 #include <regex>
 #include <shared_mutex>
 #include <string_view>
@@ -21,8 +24,6 @@
 #include <unistd.h>
 
 #ifdef __linux__
-#include <fcntl.h>
-#include <poll.h>
 #ifndef F_SETPIPE_SZ
 #define F_SETPIPE_SZ 1031
 #endif
@@ -53,6 +54,19 @@ struct LandingRecursionGuard {
     }
 };
 
+constexpr int kConnectTimeoutMs = 10'000;
+constexpr int kSniffTimeoutMs = 200;
+constexpr int64_t kRelayIdleTimeoutSec = 300;
+constexpr int kUdpPollSliceMs = 100;
+constexpr int kTcpPollSliceMs = 250;
+constexpr size_t kMaxUdpSessions = 8192;
+
+int64_t now_steady_sec() noexcept {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 void set_socket_defaults(int fd, Transport transport) {
 #ifdef SO_NOSIGPIPE
     int one = 1;
@@ -61,6 +75,82 @@ void set_socket_defaults(int fd, Transport transport) {
     if (transport == Transport::Tcp) {
         int nodelay = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        int keepalive = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+#if defined(TCP_KEEPIDLE)
+        int keepidle = 45;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+#elif defined(TCP_KEEPALIVE)
+        int keepidle = 45;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &keepidle, sizeof(keepidle));
+#endif
+#if defined(TCP_KEEPINTVL)
+        int keepintvl = 15;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
+#endif
+#if defined(TCP_KEEPCNT)
+        int keepcnt = 4;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+#endif
+    }
+}
+
+bool connect_tcp_nonblocking(int fd, const sockaddr* addr, socklen_t addr_len, int timeout_ms) {
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return false;
+    }
+
+    int rc = ::connect(fd, addr, addr_len);
+    if (rc < 0) {
+        if (errno != EINPROGRESS) {
+            return false;
+        }
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return false;
+            int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (rem_ms <= 0) rem_ms = 1;
+            pollfd pfd{fd, POLLOUT, 0};
+            int pr = ::poll(&pfd, 1, rem_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (pr == 0) return false;
+            break;
+        }
+        int so_err = 0;
+        socklen_t err_len = sizeof(so_err);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) < 0 || so_err != 0) {
+            return false;
+        }
+    }
+
+    return ::fcntl(fd, F_SETFL, flags) == 0;
+}
+
+// Polls `fd` for readability in slices until ready, stopped, or idle timeout expires.
+// Returns 1 when ready to read, 0 on stop/idle-timeout, -1 on poll error.
+int wait_fd_readable(int fd, int slice_ms, const std::atomic<bool>* stop_flag,
+                     const std::atomic<int64_t>& last_activity_sec, int64_t idle_timeout_sec) {
+    for (;;) {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return 0;
+        if (now_steady_sec() - last_activity_sec.load(std::memory_order_relaxed) >=
+            idle_timeout_sec) {
+            return 0;
+        }
+        pollfd pfd{fd, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, slice_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) continue;
+        if ((pfd.revents & POLLNVAL) != 0) return -1;
+        return 1;
     }
 }
 
@@ -145,7 +235,9 @@ SpliceResult splice_stream_loop(
     int src_fd, int dst_fd,
     const std::shared_ptr<std::atomic<uint64_t>> (&dir_counters)[3],
     const std::shared_ptr<std::atomic<uint64_t>>& endpoint_counter,
-    const std::atomic<bool>* stop_flag) {
+    const std::atomic<bool>* stop_flag,
+    std::atomic<int64_t>* last_activity_sec,
+    int64_t idle_timeout_sec) {
     int p[2] = {-1, -1};
     if (::pipe2(p, O_CLOEXEC) != 0) {
         return SpliceResult::Unsupported;
@@ -185,13 +277,23 @@ SpliceResult splice_stream_loop(
     bool any_write_spliced = false;
 
     while (!stop_flag || !stop_flag->load(std::memory_order_relaxed)) {
+        if (last_activity_sec) {
+            int ready = wait_fd_readable(src_fd, stop_flag ? 200 : kTcpPollSliceMs, stop_flag,
+                                         *last_activity_sec, idle_timeout_sec);
+            if (ready == 0) {
+                return (stop_flag && stop_flag->load(std::memory_order_relaxed))
+                           ? SpliceResult::Eof
+                           : SpliceResult::Error;
+            }
+            if (ready < 0) return SpliceResult::Error;
+        }
         ssize_t r = ::splice(src_fd, nullptr, p[1], nullptr, kSpliceChunk,
                              SPLICE_F_MOVE | SPLICE_F_MORE);
         if (r < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 pollfd pfd{src_fd, POLLIN, 0};
-                int pr = ::poll(&pfd, 1, stop_flag ? 200 : -1);
+                int pr = ::poll(&pfd, 1, stop_flag ? 200 : kTcpPollSliceMs);
                 if (pr < 0) {
                     if (errno == EINTR) continue;
                     return SpliceResult::Error;
@@ -209,6 +311,9 @@ SpliceResult splice_stream_loop(
             return SpliceResult::Eof;
         }
         any_read_spliced = true;
+        if (last_activity_sec) {
+            last_activity_sec->store(now_steady_sec(), std::memory_order_relaxed);
+        }
 
         const size_t total_chunk = static_cast<size_t>(r);
         add_traffic(total_chunk);
@@ -222,11 +327,20 @@ SpliceResult splice_stream_loop(
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     pollfd pfd{dst_fd, POLLOUT, 0};
-                    int pr = ::poll(&pfd, 1, -1);
+                    int pr = ::poll(&pfd, 1, kTcpPollSliceMs);
                     if (pr < 0) {
                         if (errno == EINTR) continue;
                         write_err = true;
                         break;
+                    }
+                    if (pr == 0) {
+                        if (last_activity_sec &&
+                            now_steady_sec() - last_activity_sec->load(std::memory_order_relaxed) >=
+                                idle_timeout_sec) {
+                            write_err = true;
+                            break;
+                        }
+                        continue;
                     }
                     if ((pfd.revents & POLLNVAL) != 0) {
                         write_err = true;
@@ -274,6 +388,9 @@ SpliceResult splice_stream_loop(
             any_write_spliced = true;
             sent += static_cast<size_t>(w);
             remaining -= static_cast<size_t>(w);
+            if (last_activity_sec) {
+                last_activity_sec->store(now_steady_sec(), std::memory_order_relaxed);
+            }
         }
 
         if (sent < total_chunk) {
@@ -317,6 +434,7 @@ bool starts_with(std::string_view s, std::string_view prefix) {
 }
 
 bool is_private_v4(uint32_t h) {
+    if ((h & 0xFF000000u) == 0x00000000u) return true;  // 0.0.0.0/8
     if ((h & 0xFF000000u) == 0x0A000000u) return true;  // 10.0.0.0/8
     if ((h & 0xFFF00000u) == 0xAC100000u) return true;  // 172.16.0.0/12
     if ((h & 0xFFFF0000u) == 0xC0A80000u) return true;  // 192.168.0.0/16
@@ -328,11 +446,66 @@ bool is_private_v4(uint32_t h) {
 bool is_private_v6(const in6_addr& v6) {
     bool all_zero_prefix = true;
     for (int i = 0; i < 15; ++i) all_zero_prefix &= (v6.s6_addr[i] == 0);
-    if (all_zero_prefix && v6.s6_addr[15] == 1) return true;
+    if (all_zero_prefix && (v6.s6_addr[15] == 1 || v6.s6_addr[15] == 0)) return true;
+    // IPv4-mapped IPv6 ::ffff:0:0/96
+    bool is_v4_mapped = true;
+    for (int i = 0; i < 10; ++i) is_v4_mapped &= (v6.s6_addr[i] == 0);
+    if (is_v4_mapped && v6.s6_addr[10] == 0xFF && v6.s6_addr[11] == 0xFF) {
+        uint32_t v4 = (uint32_t(v6.s6_addr[12]) << 24) |
+                      (uint32_t(v6.s6_addr[13]) << 16) |
+                      (uint32_t(v6.s6_addr[14]) << 8) |
+                      uint32_t(v6.s6_addr[15]);
+        return is_private_v4(v4);
+    }
     // fc00::/7 (ULA) or fe80::/10 (link-local)
     if ((v6.s6_addr[0] & 0xFE) == 0xFC) return true;
     if (v6.s6_addr[0] == 0xFE && (v6.s6_addr[1] & 0xC0) == 0x80) return true;
     return false;
+}
+
+// Post-rule private/loopback/link-local override (docs/project.md §2.3 & §4.2).
+// Does NOT trigger any new local DNS query so `Landing` no-local-DNS semantics hold.
+std::optional<Exit> private_ip_native_override(
+    const Destination& destination, const std::optional<ResolvedAddresses>& resolved_cache) {
+    in_addr a4{};
+    if (::inet_pton(AF_INET, destination.host.c_str(), &a4) == 1) {
+        if (is_private_v4(ntohl(a4.s_addr))) return Exit::NativeV4;
+        return std::nullopt;
+    }
+    in6_addr a6{};
+    if (::inet_pton(AF_INET6, destination.host.c_str(), &a6) == 1) {
+        if (is_private_v6(a6)) return Exit::NativeV6;
+        return std::nullopt;
+    }
+    if (dns_wire::normalize_host(destination.host) == "localhost") {
+        return Exit::NativeV4;
+    }
+    if (resolved_cache.has_value()) {
+        for (const auto& ip : resolved_cache->v4) {
+            if (::inet_pton(AF_INET, ip.c_str(), &a4) == 1 && is_private_v4(ntohl(a4.s_addr))) {
+                return Exit::NativeV4;
+            }
+        }
+        for (const auto& ip : resolved_cache->v6) {
+            if (::inet_pton(AF_INET6, ip.c_str(), &a6) == 1 && is_private_v6(a6)) {
+                return Exit::NativeV6;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::string make_udp_session_key(const Handoff& flow) {
+    std::string key;
+    key.reserve(flow.node.size() + flow.user.size() + flow.destination.host.size() + 12);
+    key.append(flow.node);
+    key.push_back('\0');
+    key.append(flow.user);
+    key.push_back('\0');
+    key.append(flow.destination.host);
+    key.push_back(':');
+    key.append(std::to_string(flow.destination.port));
+    return key;
 }
 
 bool domain_suffix_hit_sv(std::string_view lower_host, std::string_view lower_domain) {
@@ -477,6 +650,17 @@ public:
     }
 
     void report_connect(bool ok) override { inner_->report_connect(ok); }
+
+    bool needs_connect_reply_before_sniff() const override {
+        return inner_->needs_connect_reply_before_sniff();
+    }
+
+    int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
+        if (head_pos_ < head_.size()) {
+            return static_cast<int64_t>(read(buffer, capacity));
+        }
+        return inner_->read_sniff(buffer, capacity, timeout_ms);
+    }
 
 private:
     std::shared_ptr<InboundStream> inner_;
@@ -1543,7 +1727,90 @@ std::optional<LandingSelection> Outbound::resolve_landing(
     return selection.endpoints.empty() ? std::nullopt : std::optional{std::move(selection)};
 }
 
+void Outbound::set_bypass_private_ip(bool enabled) {
+    bypass_private_ip_.store(enabled, std::memory_order_relaxed);
+}
+
+bool Outbound::bypass_private_ip() const {
+    return bypass_private_ip_.load(std::memory_order_relaxed);
+}
+
+void Outbound::set_udp_session_ttl(std::chrono::milliseconds ttl) {
+    int64_t ms = ttl.count();
+    if (ms < 1) ms = 1;
+    udp_session_ttl_ms_.store(ms, std::memory_order_relaxed);
+}
+
 // ------------------------------------------------------------- dispatch ----
+
+bool Outbound::try_sniff_flow(Handoff& flow, bool& connect_already_reported,
+                              std::optional<std::string>& rule_host) const {
+    if (flow.stream->needs_connect_reply_before_sniff()) {
+        flow.stream->report_connect(true);
+        connect_already_reported = true;
+    }
+
+    std::vector<uint8_t> peek(2048);
+    int64_t r = -2;
+    try {
+        r = flow.stream->read_sniff(peek.data(), peek.size(), kSniffTimeoutMs);
+    } catch (...) {
+        if (!connect_already_reported) flow.stream->report_connect(false);
+        return false;
+    }
+
+    if (r > 0) {
+        peek.resize(static_cast<size_t>(r));
+        rule_host = sniff_hostname(peek.data(), peek.size());
+        flow.stream = std::make_shared<PrebufferedStream>(std::move(flow.stream), std::move(peek));
+        return true;
+    }
+    if (r == 0 || r == -1) {
+        return true;
+    }
+
+    int rfd = flow.stream->splice_read_fd();
+    if (rfd >= 0) {
+        auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(kSniffTimeoutMs);
+        bool ready = false;
+        for (;;) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (rem_ms <= 0) rem_ms = 1;
+            pollfd pfd{rfd, POLLIN, 0};
+            int pr = ::poll(&pfd, 1, rem_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pr == 0) break;
+            if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                ready = true;
+            }
+            break;
+        }
+        if (!ready) {
+            return true;
+        }
+    }
+
+    size_t got = 0;
+    try {
+        got = flow.stream->read(peek.data(), peek.size());
+    } catch (...) {
+        if (!connect_already_reported) flow.stream->report_connect(false);
+        return false;
+    }
+    if (got > 0) {
+        peek.resize(got);
+        rule_host = sniff_hostname(peek.data(), peek.size());
+        flow.stream = std::make_shared<PrebufferedStream>(std::move(flow.stream), std::move(peek));
+    }
+    return true;
+}
 
 bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
     static const std::vector<Rule> kNoRules;
@@ -1560,29 +1827,49 @@ bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
         }
         if (croute) {
             const auto& resolver = croute->dns ? croute->dns : default_resolver;
-            // Fast path passes empty raw `rules` sentinel; dispatch_with_dns looks up `croute`
-            // only if needed, or we dispatch directly using pre-compiled rules below.
             const DnsResolver& active_dns = resolver ? *resolver : *dns();
-            if (auto restored = active_dns.restore_fake_ip(flow.destination.host)) {
-                flow.destination.host = *restored;
+
+            // 1. FakeDNS restoration + unmapped FakeIP rejection.
+            if (active_dns.fake_enabled() && FakeDnsPool::is_in_fake_pool(flow.destination.host)) {
+                if (auto restored = active_dns.restore_fake_ip(flow.destination.host)) {
+                    flow.destination.host = *restored;
+                } else {
+                    flow.stream->report_connect(false);
+                    return false;
+                }
             }
+
+            // 2. Optional sniffing (P0-1 deadlock-safe).
+            bool connect_already_reported = false;
             std::optional<std::string> rule_host;
             if (croute->sniff && croute->rules && !croute->rules->empty() &&
                 flow.destination.transport == Transport::Tcp &&
                 dns_wire::ip_literal_family(flow.destination.host) != 0) {
-                std::vector<uint8_t> peek(2048);
-                size_t got = 0;
-                try {
-                    got = flow.stream->read(peek.data(), peek.size());
-                } catch (...) {
-                    flow.stream->report_connect(false);
+                if (!try_sniff_flow(flow, connect_already_reported, rule_host)) {
                     return false;
                 }
-                if (got > 0) {
-                    peek.resize(got);
-                    rule_host = sniff_hostname(peek.data(), peek.size());
-                    flow.stream = std::make_shared<PrebufferedStream>(std::move(flow.stream),
-                                                                      std::move(peek));
+            }
+
+            // 3. UDP 300s sticky session lookup (docs/project.md §3.3 & §4.3).
+            const bool is_udp = (flow.destination.transport == Transport::Udp);
+            std::string udp_key;
+            std::optional<Exit> sticky_exit;
+            std::optional<std::string> sticky_landing_ep;
+            if (is_udp) {
+                udp_key = make_udp_session_key(flow);
+                auto now = std::chrono::steady_clock::now();
+                auto ttl = std::chrono::milliseconds(
+                    udp_session_ttl_ms_.load(std::memory_order_relaxed));
+                std::lock_guard<std::mutex> lock(udp_sessions_mutex_);
+                auto it = udp_sessions_.find(udp_key);
+                if (it != udp_sessions_.end()) {
+                    if (now - it->second.last_used < ttl) {
+                        it->second.last_used = now;
+                        sticky_exit = it->second.exit;
+                        sticky_landing_ep = it->second.pinned_landing_endpoint;
+                    } else {
+                        udp_sessions_.erase(it);
+                    }
                 }
             }
 
@@ -1590,12 +1877,25 @@ bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
             const auto& compiled_rules = croute->rules ? *croute->rules : kEmptyCompiled;
             std::optional<ResolvedAddresses> resolved_cache;
             std::optional<std::string> landing_name;
-            Exit exit = evaluate_compiled_rules(rule_host, compiled_rules, croute->default_choice,
-                                                flow.destination, active_dns, resolved_cache,
-                                                landing_name);
+            Exit exit = sticky_exit.has_value()
+                            ? *sticky_exit
+                            : evaluate_compiled_rules(rule_host, compiled_rules,
+                                                      croute->default_choice, flow.destination,
+                                                      active_dns, resolved_cache, landing_name);
+
+            // 4. Optional post-rule private-IP guard (docs/project.md §2.3 & §4.2).
+            if (bypass_private_ip_.load(std::memory_order_relaxed) &&
+                (exit == Exit::Landing || exit == Exit::WarpV4 || exit == Exit::WarpV6)) {
+                if (auto native_exit =
+                        private_ip_native_override(flow.destination, resolved_cache)) {
+                    exit = *native_exit;
+                    landing_name.reset();
+                    sticky_landing_ep.reset();
+                }
+            }
 
             if (exit == Exit::Landing && g_in_landing_dial) {
-                flow.stream->report_connect(false);
+                if (!connect_already_reported) flow.stream->report_connect(false);
                 return false;
             }
             std::optional<std::string> requested = landing_name;
@@ -1604,26 +1904,63 @@ bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
             }
             std::optional<LandingSelection> selection;
             if (exit == Exit::Landing) {
-                selection = resolve_landing(requested);
+                if (sticky_landing_ep.has_value()) {
+                    selection = resolve_landing(sticky_landing_ep);
+                }
                 if (!selection.has_value()) {
-                    flow.stream->report_connect(false);
+                    selection = resolve_landing(requested);
+                }
+                if (!selection.has_value()) {
+                    if (!connect_already_reported) flow.stream->report_connect(false);
                     return false;
                 }
             }
+
+            auto record_udp_session = [&](Exit chosen_exit,
+                                          std::optional<std::string> pinned_ep) {
+                if (!is_udp) return;
+                auto now = std::chrono::steady_clock::now();
+                auto ttl = std::chrono::milliseconds(
+                    udp_session_ttl_ms_.load(std::memory_order_relaxed));
+                std::lock_guard<std::mutex> lock(udp_sessions_mutex_);
+                if (udp_sessions_.size() >= kMaxUdpSessions) {
+                    for (auto it = udp_sessions_.begin(); it != udp_sessions_.end();) {
+                        if (now - it->second.last_used >= ttl) {
+                            it = udp_sessions_.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    if (udp_sessions_.size() >= kMaxUdpSessions) {
+                        udp_sessions_.erase(udp_sessions_.begin());
+                    }
+                }
+                udp_sessions_[udp_key] = UdpSessionEntry{chosen_exit, std::move(pinned_ep), now};
+            };
 
             std::string tag = exit_tag(exit);
             TrafficCounters counters = stats.bind(flow.user, flow.node, tag);
             switch (exit) {
                 case Exit::NativeV4:
-                case Exit::NativeV6:
-                    return dial_native(flow.destination, flow, exit, counters, active_dns,
-                                       resolved_cache);
+                case Exit::NativeV6: {
+                    bool ok = dial_native(flow.destination, flow, exit, counters, active_dns,
+                                          resolved_cache, connect_already_reported);
+                    if (ok) record_udp_session(exit, std::nullopt);
+                    return ok;
+                }
                 case Exit::WarpV4:
                 case Exit::WarpV6:
-                    flow.stream->report_connect(false);
+                    if (!connect_already_reported) flow.stream->report_connect(false);
                     return false;
-                case Exit::Landing:
-                    return dial_landing(*selection, flow, counters, stats, flow.destination);
+                case Exit::Landing: {
+                    std::string chosen_ep;
+                    bool ok = dial_landing(*selection, flow, counters, stats, flow.destination,
+                                           connect_already_reported, &chosen_ep);
+                    if (ok && !chosen_ep.empty()) {
+                        record_udp_session(Exit::Landing, std::move(chosen_ep));
+                    }
+                    return ok;
+                }
             }
             return false;
         }
@@ -1653,40 +1990,70 @@ bool Outbound::dispatch_with_dns(Handoff flow, const std::vector<Rule>& rules,
                                  bool sniff, const std::shared_ptr<DnsResolver>& resolver) {
     const DnsResolver& active_dns = resolver ? *resolver : *dns();
 
-    // 1. FakeDNS restoration before rule matching (docs/project.md §2.2 & §4.2).
-    if (auto restored = active_dns.restore_fake_ip(flow.destination.host)) {
-        flow.destination.host = *restored;
-    }
-
-    // 2. Optional protocol sniffing when target is an IP literal and node has rules.
-    std::optional<std::string> rule_host;
-    if (sniff && !rules.empty() && flow.destination.transport == Transport::Tcp &&
-        dns_wire::ip_literal_family(flow.destination.host) != 0) {
-        std::vector<uint8_t> peek(2048);
-        size_t got = 0;
-        try {
-            got = flow.stream->read(peek.data(), peek.size());
-        } catch (...) {
+    // 1. FakeDNS restoration + unmapped FakeIP rejection before rule matching.
+    if (active_dns.fake_enabled() && FakeDnsPool::is_in_fake_pool(flow.destination.host)) {
+        if (auto restored = active_dns.restore_fake_ip(flow.destination.host)) {
+            flow.destination.host = *restored;
+        } else {
             flow.stream->report_connect(false);
             return false;
         }
-        if (got > 0) {
-            peek.resize(got);
-            rule_host = sniff_hostname(peek.data(), peek.size());
-            flow.stream = std::make_shared<PrebufferedStream>(std::move(flow.stream),
-                                                              std::move(peek));
+    }
+
+    // 2. Optional protocol sniffing when target is an IP literal and node has rules.
+    bool connect_already_reported = false;
+    std::optional<std::string> rule_host;
+    if (sniff && !rules.empty() && flow.destination.transport == Transport::Tcp &&
+        dns_wire::ip_literal_family(flow.destination.host) != 0) {
+        if (!try_sniff_flow(flow, connect_already_reported, rule_host)) {
+            return false;
         }
     }
 
-    // 3. Rule evaluation and exit selection, sharing one DNS lookup per flow.
+    // 3. UDP 300s sticky session lookup.
+    const bool is_udp = (flow.destination.transport == Transport::Udp);
+    std::string udp_key;
+    std::optional<Exit> sticky_exit;
+    std::optional<std::string> sticky_landing_ep;
+    if (is_udp) {
+        udp_key = make_udp_session_key(flow);
+        auto now = std::chrono::steady_clock::now();
+        auto ttl =
+            std::chrono::milliseconds(udp_session_ttl_ms_.load(std::memory_order_relaxed));
+        std::lock_guard<std::mutex> lock(udp_sessions_mutex_);
+        auto it = udp_sessions_.find(udp_key);
+        if (it != udp_sessions_.end()) {
+            if (now - it->second.last_used < ttl) {
+                it->second.last_used = now;
+                sticky_exit = it->second.exit;
+                sticky_landing_ep = it->second.pinned_landing_endpoint;
+            } else {
+                udp_sessions_.erase(it);
+            }
+        }
+    }
+
+    // 4. Rule evaluation and exit selection, sharing one DNS lookup per flow.
     std::optional<ResolvedAddresses> resolved_cache;
     std::optional<std::string> landing_name;
-    Exit exit = choose_exit(rule_host, rules, node_default, flow.destination, active_dns,
-                            resolved_cache, landing_name);
+    Exit exit = sticky_exit.has_value()
+                    ? *sticky_exit
+                    : choose_exit(rule_host, rules, node_default, flow.destination, active_dns,
+                                  resolved_cache, landing_name);
+
+    // 5. Optional post-rule private-IP guard.
+    if (bypass_private_ip_.load(std::memory_order_relaxed) &&
+        (exit == Exit::Landing || exit == Exit::WarpV4 || exit == Exit::WarpV6)) {
+        if (auto native_exit = private_ip_native_override(flow.destination, resolved_cache)) {
+            exit = *native_exit;
+            landing_name.reset();
+            sticky_landing_ep.reset();
+        }
+    }
 
     // Recursion guard: a landing dialer's carrier stream must never pick Landing.
     if (exit == Exit::Landing && g_in_landing_dial) {
-        flow.stream->report_connect(false);
+        if (!connect_already_reported) flow.stream->report_connect(false);
         return false;
     }
 
@@ -1696,26 +2063,63 @@ bool Outbound::dispatch_with_dns(Handoff flow, const std::vector<Rule>& rules,
     }
     std::optional<LandingSelection> selection;
     if (exit == Exit::Landing) {
-        selection = resolve_landing(requested);
+        if (sticky_landing_ep.has_value()) {
+            selection = resolve_landing(sticky_landing_ep);
+        }
         if (!selection.has_value()) {
-            flow.stream->report_connect(false);
+            selection = resolve_landing(requested);
+        }
+        if (!selection.has_value()) {
+            if (!connect_already_reported) flow.stream->report_connect(false);
             return false;
         }
     }
+
+    auto record_udp_session = [&](Exit chosen_exit, std::optional<std::string> pinned_ep) {
+        if (!is_udp) return;
+        auto now = std::chrono::steady_clock::now();
+        auto ttl =
+            std::chrono::milliseconds(udp_session_ttl_ms_.load(std::memory_order_relaxed));
+        std::lock_guard<std::mutex> lock(udp_sessions_mutex_);
+        if (udp_sessions_.size() >= kMaxUdpSessions) {
+            for (auto it = udp_sessions_.begin(); it != udp_sessions_.end();) {
+                if (now - it->second.last_used >= ttl) {
+                    it = udp_sessions_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (udp_sessions_.size() >= kMaxUdpSessions) {
+                udp_sessions_.erase(udp_sessions_.begin());
+            }
+        }
+        udp_sessions_[udp_key] = UdpSessionEntry{chosen_exit, std::move(pinned_ep), now};
+    };
 
     std::string tag = exit_tag(exit);
     TrafficCounters counters = stats.bind(flow.user, flow.node, tag);
 
     switch (exit) {
         case Exit::NativeV4:
-        case Exit::NativeV6:
-            return dial_native(flow.destination, flow, exit, counters, active_dns, resolved_cache);
+        case Exit::NativeV6: {
+            bool ok = dial_native(flow.destination, flow, exit, counters, active_dns,
+                                  resolved_cache, connect_already_reported);
+            if (ok) record_udp_session(exit, std::nullopt);
+            return ok;
+        }
         case Exit::WarpV4:
         case Exit::WarpV6:
-            flow.stream->report_connect(false);
+            if (!connect_already_reported) flow.stream->report_connect(false);
             return false;
-        case Exit::Landing:
-            return dial_landing(*selection, flow, counters, stats, flow.destination);
+        case Exit::Landing: {
+            std::string chosen_ep;
+            bool ok = dial_landing(*selection, flow, counters, stats, flow.destination,
+                                   connect_already_reported, &chosen_ep);
+            if (ok && !chosen_ep.empty()) {
+                record_udp_session(Exit::Landing, std::move(chosen_ep));
+            }
+            return ok;
+        }
     }
     return false;
 }
@@ -1739,7 +2143,8 @@ Exit Outbound::choose_exit(const std::optional<std::string>& rule_host,
 
 bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit exit,
                            TrafficCounters& counters, const DnsResolver& resolver,
-                           std::optional<ResolvedAddresses>& resolved_cache) const {
+                           std::optional<ResolvedAddresses>& resolved_cache,
+                           bool connect_already_reported) const {
     if (!resolved_cache.has_value()) {
         QueryStrategy strat =
             (exit == Exit::NativeV4) ? QueryStrategy::UseIPv4 : QueryStrategy::UseIPv6;
@@ -1748,7 +2153,7 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
     const auto& candidates =
         (exit == Exit::NativeV4) ? resolved_cache->v4 : resolved_cache->v6;
     if (candidates.empty()) {
-        flow.stream->report_connect(false);
+        if (!connect_already_reported) flow.stream->report_connect(false);
         return false;
     }
 
@@ -1776,7 +2181,16 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
         int candidate_fd = ::socket(family, socktype, 0);
         if (candidate_fd < 0) continue;
         set_socket_defaults(candidate_fd, destination.transport);
-        if (::connect(candidate_fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) == 0) {
+        bool connected = false;
+        if (destination.transport == Transport::Tcp) {
+            connected = connect_tcp_nonblocking(candidate_fd,
+                                                reinterpret_cast<const sockaddr*>(&ss), ss_len,
+                                                kConnectTimeoutMs);
+        } else {
+            connected =
+                (::connect(candidate_fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) == 0);
+        }
+        if (connected) {
             fd = candidate_fd;
             break;
         }
@@ -1784,13 +2198,19 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
     }
 
     if (fd < 0) {
-        flow.stream->report_connect(false);
+        if (!connect_already_reported) flow.stream->report_connect(false);
         return false;
     }
 
-    flow.stream->report_connect(true);
+    if (!connect_already_reported) {
+        flow.stream->report_connect(true);
+    }
 
     std::atomic<bool> down_done{false};
+    std::atomic<int64_t> last_activity_sec{now_steady_sec()};
+    const int down_poll_slice =
+        (destination.transport == Transport::Udp) ? kUdpPollSliceMs : kTcpPollSliceMs;
+
     std::thread down([&]() {
         std::optional<RelayBuffer> down_buf;
 #ifdef __linux__
@@ -1802,7 +2222,8 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
                 int dst_fd = flow.stream->splice_write_fd();
                 if (dst_fd >= 0) {
                     SpliceResult sr = splice_stream_loop(
-                        fd, dst_fd, counters.downlink, counters.endpoint_downlink, nullptr);
+                        fd, dst_fd, counters.downlink, counters.endpoint_downlink, &down_done,
+                        &last_activity_sec, kRelayIdleTimeoutSec);
                     if (sr == SpliceResult::Unsupported) {
                         splice_disabled = true;
                         continue;
@@ -1811,10 +2232,17 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
                 }
             }
 #endif
+            // Poll with slice timeout + 300s idle check so macOS/BSD UDP wakes
+            // promptly on teardown and idle half-open TCP sockets never leak.
+            int ready = wait_fd_readable(fd, down_poll_slice, &down_done, last_activity_sec,
+                                         kRelayIdleTimeoutSec);
+            if (ready <= 0) break;
+
             if (!down_buf.has_value()) down_buf.emplace();
             ssize_t n = ::recv(fd, down_buf->data, kRelayBufferSize, 0);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
+            last_activity_sec.store(now_steady_sec(), std::memory_order_relaxed);
             size_t written = 0;
             try {
                 written = flow.stream->write(down_buf->data, static_cast<size_t>(n));
@@ -1844,7 +2272,8 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
             int src_fd = flow.stream->splice_read_fd();
             if (src_fd >= 0) {
                 SpliceResult sr = splice_stream_loop(
-                    src_fd, fd, counters.uplink, counters.endpoint_uplink, &down_done);
+                    src_fd, fd, counters.uplink, counters.endpoint_uplink, &down_done,
+                    &last_activity_sec, kRelayIdleTimeoutSec);
                 if (sr == SpliceResult::Unsupported) {
                     up_splice_disabled = true;
                     continue;
@@ -1856,6 +2285,20 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
             }
         }
 #endif
+        if (destination.transport == Transport::Tcp) {
+            int src_fd = flow.stream->splice_read_fd();
+            if (src_fd >= 0) {
+                int ready = wait_fd_readable(src_fd, kTcpPollSliceMs, &down_done,
+                                             last_activity_sec, kRelayIdleTimeoutSec);
+                if (ready <= 0) {
+                    if (!down_done.load(std::memory_order_relaxed)) {
+                        up_error = true;
+                        down_done.store(true, std::memory_order_relaxed);
+                    }
+                    break;
+                }
+            }
+        }
         if (!up_buf.has_value()) up_buf.emplace();
         size_t n = 0;
         try {
@@ -1865,6 +2308,7 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
             break;
         }
         if (n == 0) break;
+        last_activity_sec.store(now_steady_sec(), std::memory_order_relaxed);
         counters.uplink[0]->fetch_add(n, std::memory_order_relaxed);
         counters.uplink[1]->fetch_add(n, std::memory_order_relaxed);
         counters.uplink[2]->fetch_add(n, std::memory_order_relaxed);
@@ -1890,8 +2334,8 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
     if (destination.transport == Transport::Tcp && !up_error) {
         ::shutdown(fd, SHUT_WR);
     } else {
-        ::shutdown(fd, SHUT_RDWR);
         down_done.store(true, std::memory_order_relaxed);
+        ::shutdown(fd, SHUT_RDWR);
     }
     down.join();
     ::close(fd);
@@ -1900,10 +2344,11 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
 
 bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                             TrafficCounters& counters, Stats& stats,
-                            const Destination& destination) const {
+                            const Destination& destination, bool connect_already_reported,
+                            std::string* chosen_endpoint_out) const {
     LandingRecursionGuard guard;
     if (!guard.active) {
-        flow.stream->report_connect(false);
+        if (!connect_already_reported) flow.stream->report_connect(false);
         return false;
     }
 
@@ -1915,6 +2360,10 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             continue;
         }
         if (!remote) continue;
+
+        if (chosen_endpoint_out != nullptr) {
+            *chosen_endpoint_out = endpoint->name;
+        }
 
         {
             StackCounterKey ep_up("outbound>>>landing>>>endpoint>>>", endpoint->name,
@@ -1939,9 +2388,12 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             }
         }
 
-        flow.stream->report_connect(true);
+        if (!connect_already_reported) {
+            flow.stream->report_connect(true);
+        }
 
         std::atomic<bool> down_done{false};
+        std::atomic<int64_t> last_activity_sec{now_steady_sec()};
         std::thread down([&]() {
             std::optional<RelayBuffer> down_buf;
 #ifdef __linux__
@@ -1954,7 +2406,8 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                     int dst_fd = flow.stream->splice_write_fd();
                     if (src_fd >= 0 && dst_fd >= 0) {
                         SpliceResult sr = splice_stream_loop(
-                            src_fd, dst_fd, counters.downlink, counters.endpoint_downlink, nullptr);
+                            src_fd, dst_fd, counters.downlink, counters.endpoint_downlink,
+                            &down_done, &last_activity_sec, kRelayIdleTimeoutSec);
                         if (sr == SpliceResult::Unsupported) {
                             splice_disabled = true;
                             continue;
@@ -1963,6 +2416,14 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                     }
                 }
 #endif
+                if (destination.transport == Transport::Tcp) {
+                    int src_fd = remote->splice_read_fd();
+                    if (src_fd >= 0) {
+                        int ready = wait_fd_readable(src_fd, kTcpPollSliceMs, &down_done,
+                                                     last_activity_sec, kRelayIdleTimeoutSec);
+                        if (ready <= 0) break;
+                    }
+                }
                 if (!down_buf.has_value()) down_buf.emplace();
                 size_t n = 0;
                 try {
@@ -1971,6 +2432,7 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                     break;
                 }
                 if (n == 0) break;
+                last_activity_sec.store(now_steady_sec(), std::memory_order_relaxed);
                 size_t written = 0;
                 try {
                     written = flow.stream->write(down_buf->data, n);
@@ -2004,7 +2466,8 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                 int dst_fd = remote->splice_write_fd();
                 if (src_fd >= 0 && dst_fd >= 0) {
                     SpliceResult sr = splice_stream_loop(
-                        src_fd, dst_fd, counters.uplink, counters.endpoint_uplink, &down_done);
+                        src_fd, dst_fd, counters.uplink, counters.endpoint_uplink, &down_done,
+                        &last_activity_sec, kRelayIdleTimeoutSec);
                     if (sr == SpliceResult::Unsupported) {
                         up_splice_disabled = true;
                         continue;
@@ -2013,6 +2476,20 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                 }
             }
 #endif
+            if (destination.transport == Transport::Tcp) {
+                int src_fd = flow.stream->splice_read_fd();
+                if (src_fd >= 0) {
+                    int ready = wait_fd_readable(src_fd, kTcpPollSliceMs, &down_done,
+                                                 last_activity_sec, kRelayIdleTimeoutSec);
+                    if (ready <= 0) {
+                        if (!down_done.load(std::memory_order_relaxed)) {
+                            up_error = true;
+                            down_done.store(true, std::memory_order_relaxed);
+                        }
+                        break;
+                    }
+                }
+            }
             if (!up_buf.has_value()) up_buf.emplace();
             size_t n = 0;
             try {
@@ -2021,6 +2498,7 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                 break;
             }
             if (n == 0) break;
+            last_activity_sec.store(now_steady_sec(), std::memory_order_relaxed);
             counters.uplink[0]->fetch_add(n, std::memory_order_relaxed);
             counters.uplink[1]->fetch_add(n, std::memory_order_relaxed);
             counters.uplink[2]->fetch_add(n, std::memory_order_relaxed);
@@ -2062,11 +2540,14 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             }
         } else {
             down_done.store(true, std::memory_order_relaxed);
+            remote->close_write();
         }
         down.join();
         return true;
     }
-    flow.stream->report_connect(false);
+    if (!connect_already_reported) {
+        flow.stream->report_connect(false);
+    }
     return false;
 }
 

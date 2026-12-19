@@ -395,6 +395,14 @@ bool TransportKeys::init_aead() {
     return true;
 }
 
+void TransportKeys::cleanse() {
+    aead.reset();
+    OPENSSL_cleanse(send_key.data(), send_key.size());
+    OPENSSL_cleanse(recv_key.data(), recv_key.size());
+    send_counter = 0;
+    recv_counter = 0;
+}
+
 bool aead_seal_counter(const std::array<uint8_t, 32>& key, uint64_t counter,
                        const uint8_t* plaintext, size_t plaintext_len,
                        const uint8_t* ad, size_t ad_len,
@@ -464,13 +472,17 @@ bool aead_open(const std::array<uint8_t, 32>& key, const uint8_t* ciphertext,
 std::array<uint8_t, 12> tai64n_now() {
     static std::mutex ts_mutex;
     static std::array<uint8_t, 12> last_stamp{};
+    constexpr uint32_t kWhitenStep = 1u << 24;
+    constexpr uint32_t kWhitenMask = ~(kWhitenStep - 1u);
 
     auto now = std::chrono::system_clock::now();
     auto total_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                         now.time_since_epoch())
                         .count();
+    if (total_ns < 0) total_ns = 0;
     uint64_t seconds = static_cast<uint64_t>(total_ns / 1'000'000'000LL);
-    uint32_t nanos = static_cast<uint32_t>(total_ns % 1'000'000'000LL);
+    // WireGuard whitepaper §5.4.2: whiten nanoseconds to ~16.7ms granularity.
+    uint32_t nanos = static_cast<uint32_t>(total_ns % 1'000'000'000LL) & kWhitenMask;
 
     std::array<uint8_t, 12> out{};
     // TAI64 base offset (2^62 + 10 leap-second convention matching wireguard-go).
@@ -481,12 +493,12 @@ std::array<uint8_t, 12> tai64n_now() {
     std::lock_guard<std::mutex> lock(ts_mutex);
     if (std::memcmp(out.data(), last_stamp.data(), 12) <= 0) {
         out = last_stamp;
-        // Increment 12-byte big-endian timestamp by 1 nanosecond (carrying into seconds).
+        // Increment by one whitened tick (~16.7ms) to preserve whitening & monotonicity.
         uint32_t n = (uint32_t(out[8]) << 24) | (uint32_t(out[9]) << 16) |
                      (uint32_t(out[10]) << 8) | uint32_t(out[11]);
         uint64_t s = 0;
         for (int i = 0; i < 8; ++i) s = (s << 8) | out[i];
-        n += 1;
+        n = (n & kWhitenMask) + kWhitenStep;
         if (n >= 1'000'000'000u) {
             n = 0;
             s += 1;
@@ -498,7 +510,7 @@ std::array<uint8_t, 12> tai64n_now() {
     return out;
 }
 
-// --------------------------------------------------------------- MAC1 -----
+// ------------------------------------------------------- MAC1 / Cookie ----
 
 std::array<uint8_t, 32> mac1_key_for(const PublicKey& peer_static_public) {
     static constexpr uint8_t kLabelMac1[8] = {'m', 'a', 'c', '1', '-', '-', '-', '-'};
@@ -510,6 +522,50 @@ std::array<uint8_t, 16> mac1(const std::array<uint8_t, 32>& mac1_key,
                              const uint8_t* message, size_t length) {
     // WireGuard spec: MAC(key, input) = Keyed-BLAKE2s-128 (digest_length = 16).
     return blake2s_128(message, length, mac1_key.data(), mac1_key.size());
+}
+
+std::array<uint8_t, 32> cookie_key_for(const PublicKey& peer_static_public) {
+    static constexpr uint8_t kLabelCookie[8] = {'c', 'o', 'o', 'k', 'i', 'e', '-', '-'};
+    return blake2s_concat(kLabelCookie, sizeof(kLabelCookie),
+                          peer_static_public.bytes.data(), peer_static_public.bytes.size());
+}
+
+std::array<uint8_t, 16> mac2(const std::array<uint8_t, 16>& cookie,
+                             const uint8_t* message, size_t length) {
+    return blake2s_128(message, length, cookie.data(), cookie.size());
+}
+
+void apply_mac2(std::vector<uint8_t>& handshake_wire,
+                const std::array<uint8_t, 16>& cookie) {
+    if (handshake_wire.size() != kInitiationSize && handshake_wire.size() != kResponseSize) {
+        return;
+    }
+    auto m2 = mac2(cookie, handshake_wire.data(), handshake_wire.size() - 16);
+    std::memcpy(handshake_wire.data() + handshake_wire.size() - 16, m2.data(), 16);
+}
+
+bool verify_mac2(const uint8_t* handshake_wire, size_t wire_len,
+                 const std::array<uint8_t, 16>& cookie) {
+    if (handshake_wire == nullptr ||
+        (wire_len != kInitiationSize && wire_len != kResponseSize)) {
+        return false;
+    }
+    auto expected = mac2(cookie, handshake_wire, wire_len - 16);
+    return CRYPTO_memcmp(expected.data(), handshake_wire + wire_len - 16, 16) == 0;
+}
+
+std::array<uint8_t, 16> compute_peer_cookie(const std::array<uint8_t, 32>& secret,
+                                            const uint8_t* addr_bytes,
+                                            size_t addr_len,
+                                            uint16_t port) {
+    uint8_t input[32];
+    size_t copy_len = std::min<size_t>(addr_len, 16);
+    if (copy_len > 0 && addr_bytes != nullptr) {
+        std::memcpy(input, addr_bytes, copy_len);
+    }
+    input[copy_len] = static_cast<uint8_t>((port >> 8) & 0xFFu);
+    input[copy_len + 1] = static_cast<uint8_t>(port & 0xFFu);
+    return blake2s_128(input, copy_len + 2, secret.data(), secret.size());
 }
 
 std::array<uint8_t, 32> initial_chain_key() {
@@ -604,6 +660,121 @@ std::optional<MessageResponse> MessageResponse::unmarshal(const uint8_t* data,
     std::memcpy(msg.mac1_bytes.data(), data + 60, 16);
     std::memcpy(msg.mac2_bytes.data(), data + 76, 16);
     return msg;
+}
+
+std::vector<uint8_t> MessageCookieReply::marshal() const {
+    std::vector<uint8_t> out;
+    out.reserve(kCookieReplySize);
+    out.push_back(3);
+    out.push_back(0);
+    out.push_back(0);
+    out.push_back(0);
+    out.push_back(uint8_t(receiver_index));
+    out.push_back(uint8_t(receiver_index >> 8));
+    out.push_back(uint8_t(receiver_index >> 16));
+    out.push_back(uint8_t(receiver_index >> 24));
+    out.insert(out.end(), nonce.begin(), nonce.end());
+    out.insert(out.end(), encrypted_cookie.begin(), encrypted_cookie.end());
+    return out;
+}
+
+std::optional<MessageCookieReply> MessageCookieReply::unmarshal(const uint8_t* data,
+                                                                size_t length) {
+    if (length != kCookieReplySize || data == nullptr || data[0] != 3) return std::nullopt;
+    if (data[1] != 0 || data[2] != 0 || data[3] != 0) return std::nullopt;
+    MessageCookieReply msg;
+    msg.receiver_index = uint32_t(data[4]) | (uint32_t(data[5]) << 8) |
+                         (uint32_t(data[6]) << 16) | (uint32_t(data[7]) << 24);
+    std::memcpy(msg.nonce.data(), data + 8, 24);
+    std::memcpy(msg.encrypted_cookie.data(), data + 32, 32);
+    return msg;
+}
+
+std::optional<std::vector<uint8_t>> create_cookie_reply(
+    const PublicKey& responder_public,
+    uint32_t receiver_index,
+    const std::array<uint8_t, 16>& last_mac1,
+    const std::array<uint8_t, 16>& cookie) {
+    MessageCookieReply reply;
+    reply.receiver_index = receiver_index;
+    if (RAND_bytes(reply.nonce.data(), reply.nonce.size()) != 1) {
+        return std::nullopt;
+    }
+    auto key = cookie_key_for(responder_public);
+    EVP_AEAD_CTX ctx;
+    if (EVP_AEAD_CTX_init(&ctx, EVP_aead_xchacha20_poly1305(),
+                          key.data(), key.size(), kTagSize, nullptr) != 1) {
+        return std::nullopt;
+    }
+    size_t out_len = 0;
+    int ok = EVP_AEAD_CTX_seal(&ctx,
+                               reply.encrypted_cookie.data(), &out_len,
+                               reply.encrypted_cookie.size(),
+                               reply.nonce.data(), reply.nonce.size(),
+                               cookie.data(), cookie.size(),
+                               last_mac1.data(), last_mac1.size());
+    EVP_AEAD_CTX_cleanup(&ctx);
+    OPENSSL_cleanse(key.data(), key.size());
+    if (ok != 1 || out_len != reply.encrypted_cookie.size()) {
+        return std::nullopt;
+    }
+    return reply.marshal();
+}
+
+std::optional<std::array<uint8_t, 16>> consume_cookie_reply(
+    const PublicKey& responder_public,
+    const std::array<uint8_t, 16>& last_mac1,
+    const uint8_t* reply_wire,
+    size_t reply_len,
+    uint32_t* out_receiver_index) {
+    auto msg = MessageCookieReply::unmarshal(reply_wire, reply_len);
+    if (!msg.has_value()) return std::nullopt;
+    if (out_receiver_index != nullptr) {
+        *out_receiver_index = msg->receiver_index;
+    }
+    auto key = cookie_key_for(responder_public);
+    EVP_AEAD_CTX ctx;
+    if (EVP_AEAD_CTX_init(&ctx, EVP_aead_xchacha20_poly1305(),
+                          key.data(), key.size(), kTagSize, nullptr) != 1) {
+        return std::nullopt;
+    }
+    std::array<uint8_t, 16> cookie{};
+    size_t out_len = 0;
+    int ok = EVP_AEAD_CTX_open(&ctx,
+                               cookie.data(), &out_len, cookie.size(),
+                               msg->nonce.data(), msg->nonce.size(),
+                               msg->encrypted_cookie.data(), msg->encrypted_cookie.size(),
+                               last_mac1.data(), last_mac1.size());
+    EVP_AEAD_CTX_cleanup(&ctx);
+    OPENSSL_cleanse(key.data(), key.size());
+    if (ok != 1 || out_len != cookie.size()) {
+        return std::nullopt;
+    }
+    return cookie;
+}
+
+bool verify_initiation_mac1(const PublicKey& responder_public,
+                            const uint8_t* init_wire,
+                            size_t init_len,
+                            uint32_t* out_sender_index,
+                            std::array<uint8_t, 16>* out_mac1) {
+    if (init_wire == nullptr || init_len != kInitiationSize ||
+        init_wire[0] != 1 || init_wire[1] != 0 || init_wire[2] != 0 || init_wire[3] != 0) {
+        return false;
+    }
+    auto my_m1_key = mac1_key_for(responder_public);
+    auto expected_m1 = mac1(my_m1_key, init_wire, kInitiationSize - 32);
+    if (CRYPTO_memcmp(expected_m1.data(), init_wire + kInitiationSize - 32, 16) != 0) {
+        return false;
+    }
+    if (out_sender_index != nullptr) {
+        *out_sender_index = uint32_t(init_wire[4]) | (uint32_t(init_wire[5]) << 8) |
+                            (uint32_t(init_wire[6]) << 16) | (uint32_t(init_wire[7]) << 24);
+    }
+    if (out_mac1 != nullptr) {
+        *out_mac1 = expected_m1;
+    }
+    return true;
 }
 
 // -------------------------------------------------------- ReplayWindow ---
@@ -716,6 +887,7 @@ std::optional<std::vector<uint8_t>> initiate_handshake(
     out_state.ephemeral_private = eph_priv;
     out_state.chaining_key = ck;
     out_state.hash = h;
+    out_state.last_mac1 = m1;
     return wire;
 }
 
