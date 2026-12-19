@@ -299,14 +299,16 @@ void Server::install_landings(const ServerConfig& config, std::string& error) {
             lcfg.pass = json_str(s, "pass", "password");
             lcfg.dns = resolver;
             dialer = make_socks_landing(std::move(lcfg));
-        } else if (proto == "ss2022") {
+        } else if (proto == "ss2022" || proto == "ss" || proto == "shadowsocks") {
             Ss2022LandingConfig lcfg;
             lcfg.address = endpoint.address;
             lcfg.port = endpoint.port;
             lcfg.method = json_str(s, "method");
             lcfg.password = json_str(s, "password", "key");
             lcfg.dns = resolver;
-            if (lcfg.method.empty() || lcfg.password.empty()) {
+            auto parsed_m = ss2022::parse_method(lcfg.method);
+            if (!parsed_m.has_value() || lcfg.password.empty() ||
+                (proto == "ss2022" && parsed_m->is_classic())) {
                 error = "landing dial setup failed: " + endpoint.name;
                 return;
             }
@@ -508,6 +510,7 @@ bool Server::start(const ServerConfig& config, std::string& error) {
 }
 
 bool Server::run(const std::string& config_text, std::string& error) {
+    error.clear();
     auto config = ServerConfig::parse(config_text, error);
     if (!config.has_value()) return false;
 
@@ -541,10 +544,15 @@ bool Server::run(const std::string& config_text, std::string& error) {
     register_inbound("socks", socks_factory);
     register_inbound("socks5", socks_factory);
 
-    // 2. Shadowsocks 2022 (AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305, TCP or UDP)
-    register_inbound("ss2022", [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
+    // 2. Shadowsocks 2022 (SIP022) & Classic Shadowsocks AEAD (SIP004: aes-128-gcm,
+    //    aes-256-gcm, chacha20-ietf-poly1305; TCP or UDP)
+    auto ss_factory = [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {
         json s = json::parse(node.settings_json, nullptr, false);
         std::string method = json_str(s, "method");
+        auto parsed_m = ss2022::parse_method(method);
+        if (!parsed_m.has_value()) return false;
+        if (node.protocol == "ss2022" && parsed_m->is_classic()) return false;
+
         std::string tr_str = json_str(s, "transport", "network");
         Transport tr = (tr_str == "udp" || tr_str == "UDP") ? Transport::Udp : Transport::Tcp;
 
@@ -553,7 +561,7 @@ bool Server::run(const std::string& config_text, std::string& error) {
         if (!srv_key.empty() && !node.accounts_json.empty()) {
             inbound->set_server_key(srv_key);
         } else if (!srv_key.empty() && node.accounts_json.empty()) {
-            inbound->add_user({node.tag + "@ss2022", srv_key});
+            inbound->add_user({node.tag + "@" + node.protocol, srv_key});
         }
         for (const auto& account : protocol_accounts(node)) {
             std::string pw =
@@ -570,7 +578,10 @@ bool Server::run(const std::string& config_text, std::string& error) {
             [ptr](const std::string& email) { return ptr->remove_user(email); });
         own_node(std::move(inbound));
         return true;
-    });
+    };
+    register_inbound("ss2022", ss_factory);
+    register_inbound("ss", ss_factory);
+    register_inbound("shadowsocks", ss_factory);
 
     // 3. AnyTLS (`AnyTLS + TLS` and `AnyTLS + ShadowTLS v1/v2/v3`)
     register_inbound("anytls", [this](const NodeConfig& node, Outbound& outbound, Stats& stats) {

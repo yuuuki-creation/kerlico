@@ -6,22 +6,23 @@
 
 ## 支持协议矩阵
 
-### 服务端入站（10 种组合）
+### 服务端入站（11 种组合）
 
 1. `ss2022`（`2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305`，TCP + UDP）
-2. `socks5`（`noauth` / `password`，CONNECT + UDP ASSOCIATE）
-3. `vless + tcp + XTLS-Vision + REALITY`（含 `CommandMux` / `XUDP` 与 Linux 内核 `splice()` 零拷贝直通）
-4. `vless + xhttp + REALITY`（HTTP/2 载体，`stream-one` / `packet-up` / `auto`）
-5. `AnyTLS + TLS`（含 UoT v1/v2）
-6. `AnyTLS + ShadowTLS v1/v2/v3`
-7. `mieru`（TCP / UDP 外层载体，与官方 `mita` 互通）
-8. `hy2`（Hysteria 2 QUIC/HTTP3 + UDP Datagram 分片重组 + Salamander 混淆）
-9. `wg`（WireGuard Noise_IKpsk2 + 内置用户态 IPv4/IPv6 TCP/UDP 栈）
-10. `openvpn + tcp`（OpenVPN 2.x TLS-Crypt / AEAD 数据面 + 内置用户态 TCP/UDP 栈）
+2. `ss` / `shadowsocks`（经典 AEAD：`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`，TCP + UDP）
+3. `socks5`（`noauth` / `password`，CONNECT + UDP ASSOCIATE）
+4. `vless + tcp + XTLS-Vision + REALITY`（含 `CommandMux` / `XUDP` 与 Linux 内核 `splice()` 零拷贝直通）
+5. `vless + xhttp + REALITY`（HTTP/2 载体，`stream-one` / `packet-up` / `auto`）
+6. `AnyTLS + TLS`（含 UoT v1/v2）
+7. `AnyTLS + ShadowTLS v1/v2/v3`
+8. `mieru`（TCP / UDP 外层载体，与官方 `mita` 互通）
+9. `hy2`（Hysteria 2 QUIC/HTTP3 + UDP Datagram 分片重组 + Salamander 混淆）
+10. `wg`（WireGuard Noise_IKpsk2 + 内置用户态 IPv4/IPv6 TCP/UDP 栈）
+11. `openvpn + tcp`（OpenVPN 2.x TLS-Crypt / AEAD 数据面 + 内置用户态 TCP/UDP 栈）
 
-### 落地拨号器（7 种协议）
+### 落地拨号器（8 种协议）
 
-`vless`、`anytls`、`socks`、`ss2022`、`mieru`、`hy2`、`wg`（支持命名端点与固定顺序多落地 `landingPolicies` 故障自动转移，以及节点级 `landingAccess` 权限隔离）。
+`vless`、`anytls`、`socks`、`ss2022`、`ss`（`shadowsocks`）、`mieru`、`hy2`、`wg`（支持命名端点与固定顺序多落地 `landingPolicies` 故障自动转移，以及节点级 `landingAccess` 权限隔离）。
 
 ### 核心组件
 

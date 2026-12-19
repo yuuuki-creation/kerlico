@@ -19,20 +19,21 @@ Kerlico 服务端是一个多协议代理服务端：
 
 | # | 组合 | 说明 |
 |---|------|------|
-| 1 | ss2022 | Shadowsocks 2022 |
-| 2 | socks5 | 带密码与不带密码两种认证 |
-| 3 | vless + tcp + XTLS-Vision + REALITY | tcp/raw 载体 |
-| 4 | vless + xhttp + REALITY | XHTTP（H2）载体 |
-| 5 | AnyTLS + TLS | |
-| 6 | AnyTLS + ShadowTLS v1/v2/v3 | |
-| 7 | mieru | 与官方 mita/mihomo 互通 |
-| 8 | hy2 | Hysteria 2 |
-| 9 | wg | WireGuard |
-| 10 | openvpn + tcp | 仅 TCP 外层载体 |
+| 1 | ss2022 | Shadowsocks 2022（SIP022：`2022-blake3-aes-128-gcm` / `256-gcm` / `chacha20-poly1305`） |
+| 2 | ss / shadowsocks | 经典 Shadowsocks AEAD（SIP004：`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`，TCP + UDP） |
+| 3 | socks5 | 带密码与不带密码两种认证 |
+| 4 | vless + tcp + XTLS-Vision + REALITY | tcp/raw 载体 |
+| 5 | vless + xhttp + REALITY | XHTTP（H2）载体 |
+| 6 | AnyTLS + TLS | |
+| 7 | AnyTLS + ShadowTLS v1/v2/v3 | |
+| 8 | mieru | 与官方 mita/mihomo 互通 |
+| 9 | hy2 | Hysteria 2 |
+| 10 | wg | WireGuard |
+| 11 | openvpn + tcp | 仅 TCP 外层载体 |
 
 其它组合一律不支持（历史实现归档于 `archive/unsupported-combinations`）。
 
-落地（服务端把整条流交给远端代理）支持：VLESS、AnyTLS、SOCKS5、SS2022、mieru、Hy2、WireGuard。OpenVPN 无落地能力。
+落地（服务端把整条流交给远端代理）支持：VLESS、AnyTLS、SOCKS5、SS2022、SS（AEAD）、mieru、Hy2、WireGuard。OpenVPN 无落地能力。
 
 ## 2. 总体架构
 
@@ -362,7 +363,7 @@ flowchart LR
     P3 --> P4["阶段4: 全协议数据面性能优化<br/>Linux splice 零拷贝 / 零分配 AEAD /<br/>recvmmsg 批处理 / 环形缓冲"]
 ```
 
-全部 10 种服务端入站组合、7 种落地拨号器、VLESS `CommandMux (0x03 / XUDP)`、独立 `libkerlico-dns`（含 FakeDNS 与 UDP/TCP 监听）、嗅探与 gRPC 管理接口均已完成并通过本机 `ctest`（28/28）及海外多机跨实现分流测试。
+全部 11 种服务端入站组合、8 种落地拨号器、VLESS `CommandMux (0x03 / XUDP)`、独立 `libkerlico-dns`（含 FakeDNS 与 UDP/TCP 监听）、嗅探与 gRPC 管理接口均已完成并通过本机 `ctest`（28/28）及海外多机跨实现分流测试。
 
 ### 6.1 协议保真与数据面性能架构
 
@@ -370,7 +371,7 @@ flowchart LR
 
 | 协议 | 权威线格式参考 | 数据面关键优化 |
 |---|---|---|
-| ss2022 | Shadowsocks 2022 规范与 shadowsocks-rust | 预分配帧缓冲单次 `send()`、32 KiB 预读直接解密至调用方、BLAKE3 上下文复用与 SIMD（AVX2/SSE4.1/NEON）、CoW 用户快照、`sendmsg` 零拼接 UDP 封装、统一 `SO_LINGER` 抗探测关流与双代滑动时间窗防重放 |
+| ss2022 / ss | Shadowsocks 2022（SIP022）与经典 AEAD（SIP004）规范 / shadowsocks-rust | 预分配帧缓冲单次 `send()`、32 KiB 预读直接解密至调用方、BLAKE3 上下文复用与 SIMD（AVX2/SSE4.1/NEON）、HKDF-SHA1 经典子密钥派生、CoW 用户快照、原地零拷贝 UDP 封装、统一 `SO_LINGER` 抗探测关流与双代滑动时间窗防重放 |
 | socks5 | RFC 1928 / RFC 1929 | `InboundStream` 暴露底层 fd，Linux 下走内核 `splice()` 零拷贝管道；UDP `sendmsg` 双段 `iovec` 零拷贝封装、控制连接同源 IP 校验与可回收工作线程 |
 | vless | Xray-core（VLESS / XUDP / REALITY / Vision / XHTTP） | Vision 进入 `kCommandDirect` 后自动切换至内核 `splice()` 零拷贝直通（含跨块 TLS 状态机）；REALITY 24B 加密 TLS 1.3 Fatal Alert 与启动期目标站 Post-Handshake 探测；XHTTP H2 流/线程即时回收、`stream-one` 与未鉴权 POST 限额；XUDP `GlobalID` FullCone 保持 |
 | anytls | enfein/anytls、shadow-tls（v1/v2/v3） | `[7B 帧头 + 负载]` 合并单 TLS 记录写出、非阻塞 Mux 防队头死锁、拨号完成延后 `CmdSynAck` 与 Landing 会话池复用；ShadowTLS v3 支持 TLS 1.3 `HelloRetryRequest` 与 TLS 1.2 降级无篡改回落 |

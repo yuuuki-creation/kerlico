@@ -207,6 +207,51 @@ int main() {
     })", error));
     assert(!error.empty());
 
+    // Classic Shadowsocks (`ss` / `shadowsocks`) inbound + landing assembly,
+    // and strict rejection of classic ciphers on `ss2022` nodes.
+    {
+        uint16_t ss_port = free_port();
+        uint16_t socks_entry = free_port();
+        Server ss_srv;
+        std::string ss_cfg = R"({
+          "dns": { "hosts": { "ss-echo.internal": "127.0.0.1" } },
+          "landings": {
+            "classic-ss": {
+              "protocol": "ss",
+              "address": "127.0.0.1",
+              "port": )" + std::to_string(ss_port) + R"(,
+              "settings": { "method": "aes-256-gcm", "password": "classic-srv-password" }
+            }
+          },
+          "inbounds": [
+            {
+              "tag": "ss-in", "protocol": "shadowsocks", "listen": "127.0.0.1", "port": )" +
+            std::to_string(ss_port) + R"(,
+              "settings": { "method": "aes-256-gcm", "password": "classic-srv-password" }
+            },
+            {
+              "tag": "entry", "protocol": "socks", "listen": "127.0.0.1", "port": )" +
+            std::to_string(socks_entry) + R"(,
+              "settings": { "auth": "noauth" },
+              "rules": [{ "domain": ["ss-echo.internal"], "outbound": "landing:classic-ss" }]
+            }
+          ]
+        })";
+        assert(ss_srv.run(ss_cfg, error));
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        assert(socks_connect_domain_relay(socks_entry, "ss-echo.internal", echo_port,
+                                          "via classic ss"));
+
+        // `ss2022` protocol must still reject classic AEAD ciphers.
+        Server bad_ss2022;
+        assert(!bad_ss2022.run(R"({
+          "inbounds": [{
+            "tag": "bad", "protocol": "ss2022", "listen": "127.0.0.1", "port": 0,
+            "settings": { "method": "aes-256-gcm", "password": "pw" }
+          }]
+        })", error));
+    }
+
     std::printf("server assembly tests ok\n");
     return 0;
 }
