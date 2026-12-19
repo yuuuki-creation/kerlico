@@ -367,9 +367,9 @@ struct WgInbound::Impl {
         rx_plain_buf.reserve(std::max<size_t>(2048, static_cast<size_t>(mtu_) + 64));
 
 #ifdef __linux__
-        constexpr unsigned int kBatchSize = 32;
+        constexpr unsigned int kBatchSize = 16;
         const size_t slot_size = std::max<size_t>(
-            4096, std::min<size_t>(65'536, static_cast<size_t>(mtu_) + 512));
+            2048, std::min<size_t>(65'536, static_cast<size_t>(mtu_) + 256));
         std::vector<uint8_t> batch_buf(kBatchSize * slot_size);
         std::array<iovec, kBatchSize> iovs{};
         std::array<mmsghdr, kBatchSize> msgs{};

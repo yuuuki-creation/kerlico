@@ -9,6 +9,10 @@
 #include <string>
 #include <thread>
 
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace {
 
 constexpr const char* kKerlicoVersion = "2.0.0";
@@ -35,6 +39,10 @@ void print_usage(const char* argv0) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(__linux__) && defined(__GLIBC__)
+    ::mallopt(M_ARENA_MAX, 2);
+    ::mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+#endif
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
 #endif

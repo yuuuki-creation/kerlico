@@ -373,7 +373,7 @@ flowchart LR
 | vless | Xray-core（VLESS / XUDP / REALITY / Vision / XHTTP） | Vision 进入 `kCommandDirect` 后自动切换至内核 `splice()` 零拷贝直通；32 KiB TLS 记录预读与原地 AEAD 加解密；连续环形缓冲替代逐字节队列 |
 | anytls | enfein/anytls、shadow-tls（v1/v2/v3） | `[7B 帧头 + 负载]` 合并单 TLS 记录写出、ShadowTLS v2/v3 `sendmsg` 零拼接 HMAC 帧与 64 位 XOR、有界环形接收缓冲即时归还空闲内存 |
 | mieru | enfein/mieru 官方 `docs/protocol.md` | 单 `HMAC_CTX` PBKDF2 与 2 分钟时间窗 AEAD 会话缓存、连续环形重组缓冲、TCP 段合并写出 |
-| hy2 | apernet/hysteria 官方协议文档 | 连续 2-span `RingBuffer` + `lsquic_stream_writev` 零拷贝刷写、16 MiB/6 MiB 流控窗口、Linux `recvmmsg`/`sendmmsg` 批量收发、64 位 Salamander 掩码 |
+| hy2 | apernet/hysteria 官方协议文档 | 连续 2-span `RingBuffer`（空闲自动回收）+ `lsquic_stream_writev` 零拷贝刷写、2 MiB/512 KiB 低驻留流控窗口、Linux `recvmmsg`/`sendmmsg` 批量收发、64 位 Salamander 掩码 |
 | wg | RFC 8436 / WireGuard 白皮书 | `TransportKeys` 常驻缓存 `EVP_AEAD_CTX`、原地零分配 Type-4 封装、Linux `recvmmsg` 批量收包、64 位折叠校验和与有界 TCP 环形缓冲 |
 | openvpn | OpenVPN 2.x TCP 载体与 control/data 帧格式 | `EVP_AEAD_CTX_seal_scatter` 写入复用发送缓冲、TCP 接收缓冲原地切片解密、单次分配 L3+L4 包构造 |
 
