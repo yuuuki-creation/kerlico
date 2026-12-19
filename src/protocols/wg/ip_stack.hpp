@@ -94,6 +94,7 @@ class TunnelStream : public InboundStream {
 public:
     // Signals graceful downlink completion (sends TCP FIN|ACK on TCP flows).
     virtual void finish_downlink() = 0;
+    void close_write() override { finish_downlink(); }
     // Immediately aborts the stream (used on peer removal or node shutdown).
     virtual void abort() = 0;
 };

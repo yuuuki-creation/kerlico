@@ -270,6 +270,20 @@ int main() {
         assert(p4_tcp.has_value() && p4_tcp->addresses.size() == 1 &&
                p4_tcp->addresses[0] == fake_ip);
 
+        // IPv6 FakeDNS allocation + case-insensitive / non-canonical IPv6 restore + fast-path rejects.
+        std::string fake_v6 = resolver->fake_pool().allocate_v6("v6.example.com.");
+        assert(fake_v6.rfind("fc00::", 0) == 0);
+        assert(resolver->restore_fake_ip(fake_v6) == std::string("v6.example.com"));
+        assert(resolver->restore_fake_ip("FC00:0000:0000:0000:0000:0000:0000:0001") ==
+               std::string("v6.example.com"));
+        assert(!resolver->restore_fake_ip("www.example.com").has_value());
+        assert(!resolver->restore_fake_ip("facebook.com").has_value());
+        assert(!resolver->restore_fake_ip("fcdn.example.net").has_value());
+        assert(!resolver->restore_fake_ip("198.17.255.255").has_value());
+        assert(!resolver->restore_fake_ip("198.20.0.1").has_value());
+        assert(!resolver->restore_fake_ip("fd00::1").has_value());
+        assert(!resolver->restore_fake_ip("fc00:4000::1").has_value());
+
         listener.stop();
     }
 

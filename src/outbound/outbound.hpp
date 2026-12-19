@@ -57,6 +57,12 @@ public:
     virtual size_t write(const uint8_t* data, size_t length) = 0;
     // Signals TCP write half-close (EOF on outgoing direction) while keeping reads open.
     virtual void close_write() {}
+    // Optional zero-copy kernel splice hooks: when a TCP direction is in raw
+    // unencrypted passthrough with zero buffered user-space bytes (e.g. SOCKS5 TCP,
+    // XTLS-Vision after kCommandDirect, ShadowTLS v1 post-handshake), returning
+    // fd >= 0 lets Outbound splice() directly in kernel space on Linux.
+    virtual int splice_read_fd() const { return -1; }
+    virtual int splice_write_fd() const { return -1; }
     // Reports the dial result to the client protocol before copying starts.
     virtual void report_connect(bool ok) { (void)ok; }
 };

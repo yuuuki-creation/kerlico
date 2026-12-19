@@ -146,12 +146,18 @@ struct MessageResponse {
                                                     size_t length);
 };
 
+struct TransportAead;
+
 // The transport keys derived at the end of the handshake.
 struct TransportKeys {
     std::array<uint8_t, 32> send_key{};   // our direction's ChaCha key
     std::array<uint8_t, 32> recv_key{};   // the peer's direction
     uint64_t send_counter{0};
     uint64_t recv_counter{0};
+    std::shared_ptr<TransportAead> aead{};
+
+    // Initializes cached BoringSSL EVP_AEAD_CTX instances for send_key and recv_key.
+    bool init_aead();
 };
 
 // Sliding 8128-packet anti-replay window matching Linux kernel wg & wireguard-go.
@@ -239,6 +245,15 @@ std::optional<ResponderAccepted> respond_handshake(
 // Type 4 Transport Data packet framing:
 //   [4, 0, 0, 0, receiver_index(4 LE), counter(8 LE), AEAD(padded_ip_packet)]
 // Pads non-empty IP packets with zeros to a multiple of 16 bytes (up to `mtu`).
+// Seals directly in-place into `out_wire` with zero temporary buffer allocations.
+bool seal_transport_packet_into(
+    uint32_t peer_index,
+    TransportKeys& keys,
+    const uint8_t* ip_packet,
+    size_t ip_len,
+    size_t mtu,
+    std::vector<uint8_t>& out_wire);
+
 std::optional<std::vector<uint8_t>> seal_transport_packet(
     uint32_t peer_index,
     TransportKeys& keys,

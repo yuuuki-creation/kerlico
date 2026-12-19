@@ -38,8 +38,14 @@ public:
         return received_;
     }
 
-    void finish() {
+    void close_write() override {
+        std::lock_guard<std::mutex> lock(mutex_);
         more_ = false;
+        ready_.notify_all();
+    }
+
+    void finish() {
+        close_write();
     }
 
 private:

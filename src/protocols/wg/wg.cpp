@@ -242,11 +242,19 @@ void blake2s_raw(const uint8_t* data, size_t length,
 
 std::array<uint8_t, 32> blake2s_concat(const uint8_t* a, size_t a_len,
                                        const uint8_t* b, size_t b_len) {
-    std::vector<uint8_t> buf;
-    buf.reserve(a_len + b_len);
-    if (a && a_len > 0) buf.insert(buf.end(), a, a + a_len);
-    if (b && b_len > 0) buf.insert(buf.end(), b, b + b_len);
-    return blake2s(buf.data(), buf.size());
+    const size_t len0 = (a != nullptr) ? a_len : 0;
+    const size_t len1 = (b != nullptr) ? b_len : 0;
+    const size_t total = len0 + len1;
+    if (total <= 128) {
+        uint8_t stack_buf[128];
+        if (len0 > 0) std::memcpy(stack_buf, a, len0);
+        if (len1 > 0) std::memcpy(stack_buf + len0, b, len1);
+        return blake2s(stack_buf, total);
+    }
+    std::vector<uint8_t> buf(total);
+    if (len0 > 0) std::memcpy(buf.data(), a, len0);
+    if (len1 > 0) std::memcpy(buf.data() + len0, b, len1);
+    return blake2s(buf.data(), total);
 }
 
 }  // namespace
@@ -281,18 +289,28 @@ std::array<uint8_t, 32> hmac_blake2s(const uint8_t* key, size_t key_length,
         inner_key[i] = block_key[i] ^ 0x36;
         outer_key[i] = block_key[i] ^ 0x5C;
     }
-    std::vector<uint8_t> inner;
-    inner.reserve(64 + in0_length + in1_length);
-    inner.insert(inner.end(), inner_key.begin(), inner_key.end());
-    if (in0 && in0_length > 0) inner.insert(inner.end(), in0, in0 + in0_length);
-    if (in1 && in1_length > 0) inner.insert(inner.end(), in1, in1 + in1_length);
-    auto inner_hash = blake2s(inner.data(), inner.size());
+    const size_t len0 = (in0 != nullptr) ? in0_length : 0;
+    const size_t len1 = (in1 != nullptr) ? in1_length : 0;
+    const size_t inner_total = 64 + len0 + len1;
+    std::array<uint8_t, 32> inner_hash{};
+    if (inner_total <= 160) {
+        uint8_t inner_stack[160];
+        std::memcpy(inner_stack, inner_key.data(), 64);
+        if (len0 > 0) std::memcpy(inner_stack + 64, in0, len0);
+        if (len1 > 0) std::memcpy(inner_stack + 64 + len0, in1, len1);
+        inner_hash = blake2s(inner_stack, inner_total);
+    } else {
+        std::vector<uint8_t> inner(inner_total);
+        std::memcpy(inner.data(), inner_key.data(), 64);
+        if (len0 > 0) std::memcpy(inner.data() + 64, in0, len0);
+        if (len1 > 0) std::memcpy(inner.data() + 64 + len0, in1, len1);
+        inner_hash = blake2s(inner.data(), inner.size());
+    }
 
-    std::vector<uint8_t> outer;
-    outer.reserve(64 + 32);
-    outer.insert(outer.end(), outer_key.begin(), outer_key.end());
-    outer.insert(outer.end(), inner_hash.begin(), inner_hash.end());
-    return blake2s(outer.data(), outer.size());
+    uint8_t outer[96];
+    std::memcpy(outer, outer_key.data(), 64);
+    std::memcpy(outer + 64, inner_hash.data(), 32);
+    return blake2s(outer, sizeof(outer));
 }
 
 std::array<uint8_t, 32> kdf1(const std::array<uint8_t, 32>& key,
@@ -336,6 +354,46 @@ void kdf3(std::array<uint8_t, 32>& t0, std::array<uint8_t, 32>& t1,
 }
 
 // --------------------------------------------------------------- AEAD -----
+
+struct TransportAead {
+    std::array<uint8_t, 32> send_key_bound{};
+    std::array<uint8_t, 32> recv_key_bound{};
+    EVP_AEAD_CTX send_ctx{};
+    EVP_AEAD_CTX recv_ctx{};
+
+    TransportAead() {
+        EVP_AEAD_CTX_zero(&send_ctx);
+        EVP_AEAD_CTX_zero(&recv_ctx);
+    }
+
+    ~TransportAead() {
+        EVP_AEAD_CTX_cleanup(&send_ctx);
+        EVP_AEAD_CTX_cleanup(&recv_ctx);
+        OPENSSL_cleanse(send_key_bound.data(), send_key_bound.size());
+        OPENSSL_cleanse(recv_key_bound.data(), recv_key_bound.size());
+    }
+
+    TransportAead(const TransportAead&) = delete;
+    TransportAead& operator=(const TransportAead&) = delete;
+};
+
+bool TransportKeys::init_aead() {
+    auto cache = std::make_shared<TransportAead>();
+    if (EVP_AEAD_CTX_init(&cache->send_ctx, EVP_aead_chacha20_poly1305(),
+                          send_key.data(), send_key.size(),
+                          kTagSize, nullptr) != 1) {
+        return false;
+    }
+    if (EVP_AEAD_CTX_init(&cache->recv_ctx, EVP_aead_chacha20_poly1305(),
+                          recv_key.data(), recv_key.size(),
+                          kTagSize, nullptr) != 1) {
+        return false;
+    }
+    cache->send_key_bound = send_key;
+    cache->recv_key_bound = recv_key;
+    aead = std::move(cache);
+    return true;
+}
 
 bool aead_seal_counter(const std::array<uint8_t, 32>& key, uint64_t counter,
                        const uint8_t* plaintext, size_t plaintext_len,
@@ -455,17 +513,23 @@ std::array<uint8_t, 16> mac1(const std::array<uint8_t, 32>& mac1_key,
 }
 
 std::array<uint8_t, 32> initial_chain_key() {
-    static const char* kConstruction = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
-    return blake2s(reinterpret_cast<const uint8_t*>(kConstruction),
-                   std::strlen(kConstruction));
+    static const std::array<uint8_t, 32> kCached = []() {
+        const char* kConstruction = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+        return blake2s(reinterpret_cast<const uint8_t*>(kConstruction),
+                       std::strlen(kConstruction));
+    }();
+    return kCached;
 }
 
 std::array<uint8_t, 32> initial_chain_hash() {
-    static const char* kIdentifier = "WireGuard v1 zx2c4 Jason@zx2c4.com";
-    auto ck = initial_chain_key();
-    return blake2s_concat(ck.data(), ck.size(),
-                          reinterpret_cast<const uint8_t*>(kIdentifier),
-                          std::strlen(kIdentifier));
+    static const std::array<uint8_t, 32> kCached = []() {
+        const char* kIdentifier = "WireGuard v1 zx2c4 Jason@zx2c4.com";
+        auto ck = initial_chain_key();
+        return blake2s_concat(ck.data(), ck.size(),
+                              reinterpret_cast<const uint8_t*>(kIdentifier),
+                              std::strlen(kIdentifier));
+    }();
+    return kCached;
 }
 
 // ----------------------------------------------------------- Messages ----
@@ -705,6 +769,7 @@ std::optional<CompletedSession> complete_handshake(
     kdf2(out.keys.send_key, out.keys.recv_key, ck, nullptr, 0);
     out.keys.send_counter = 0;
     out.keys.recv_counter = 0;
+    if (!out.keys.init_aead()) return std::nullopt;
     return out;
 }
 
@@ -840,10 +905,73 @@ std::optional<ResponderAccepted> respond_handshake(
     kdf2(out.session.keys.recv_key, out.session.keys.send_key, ck, nullptr, 0);
     out.session.keys.send_counter = 0;
     out.session.keys.recv_counter = 0;
+    if (!out.session.keys.init_aead()) return std::nullopt;
     return out;
 }
 
 // -------------------------------------------------- Transport Data (4) ---
+
+bool seal_transport_packet_into(
+    uint32_t peer_index,
+    TransportKeys& keys,
+    const uint8_t* ip_packet,
+    size_t ip_len,
+    size_t mtu,
+    std::vector<uint8_t>& out_wire) {
+    if (ip_len > 65'472 || (ip_len > 0 && ip_len > mtu)) return false;
+    if (keys.send_counter >= ReplayWindow::kRejectAfterMessages) return false;
+    if (!keys.aead || keys.aead->send_key_bound != keys.send_key) {
+        if (!keys.init_aead()) return false;
+    }
+
+    size_t padded_len = 0;
+    if (ip_len > 0) {
+        size_t rem = ip_len & 15u;
+        padded_len = (rem == 0) ? ip_len : (ip_len + (16u - rem));
+        if (padded_len > mtu && mtu >= ip_len) {
+            padded_len = mtu;
+        }
+    }
+
+    const uint64_t counter = keys.send_counter++;
+    const size_t total_len = kTransportHeaderSize + padded_len + kTagSize;
+    out_wire.resize(total_len);
+    uint8_t* dst = out_wire.data();
+
+    dst[0] = 4;
+    dst[1] = 0;
+    dst[2] = 0;
+    dst[3] = 0;
+    dst[4] = static_cast<uint8_t>(peer_index & 0xFFu);
+    dst[5] = static_cast<uint8_t>((peer_index >> 8) & 0xFFu);
+    dst[6] = static_cast<uint8_t>((peer_index >> 16) & 0xFFu);
+    dst[7] = static_cast<uint8_t>((peer_index >> 24) & 0xFFu);
+    for (int i = 0; i < 8; ++i) {
+        dst[8 + i] = static_cast<uint8_t>((counter >> (i * 8)) & 0xFFu);
+    }
+
+    uint8_t* body = dst + kTransportHeaderSize;
+    if (ip_len > 0 && ip_packet != nullptr) {
+        std::memcpy(body, ip_packet, ip_len);
+    }
+    if (padded_len > ip_len) {
+        std::memset(body + ip_len, 0, padded_len - ip_len);
+    }
+
+    uint8_t nonce[12] = {0};
+    std::memcpy(nonce + 4, dst + 8, 8);
+
+    size_t sealed_len = 0;
+    if (EVP_AEAD_CTX_seal(&keys.aead->send_ctx,
+                          body, &sealed_len, padded_len + kTagSize,
+                          nonce, sizeof(nonce),
+                          body, padded_len,
+                          nullptr, 0) != 1 ||
+        sealed_len != padded_len + kTagSize) {
+        return false;
+    }
+    return true;
+}
 
 std::optional<std::vector<uint8_t>> seal_transport_packet(
     uint32_t peer_index,
@@ -851,44 +979,10 @@ std::optional<std::vector<uint8_t>> seal_transport_packet(
     const uint8_t* ip_packet,
     size_t ip_len,
     size_t mtu) {
-    if (ip_len > 65'472 || (ip_len > 0 && ip_len > mtu)) return std::nullopt;
-    if (keys.send_counter >= ReplayWindow::kRejectAfterMessages) return std::nullopt;
-
-    size_t padded_len = 0;
-    if (ip_len > 0) {
-        size_t rem = ip_len % 16;
-        padded_len = (rem == 0) ? ip_len : (ip_len + (16 - rem));
-        if (padded_len > mtu && mtu >= ip_len) {
-            padded_len = mtu;
-        }
-    }
-
-    std::vector<uint8_t> padded(padded_len, 0);
-    if (ip_len > 0 && ip_packet != nullptr) {
-        std::memcpy(padded.data(), ip_packet, ip_len);
-    }
-
-    uint64_t counter = keys.send_counter++;
-    std::vector<uint8_t> ciphertext;
-    if (!aead_seal_counter(keys.send_key, counter,
-                           padded.data(), padded.size(),
-                           nullptr, 0, ciphertext)) {
+    std::vector<uint8_t> wire;
+    if (!seal_transport_packet_into(peer_index, keys, ip_packet, ip_len, mtu, wire)) {
         return std::nullopt;
     }
-
-    std::vector<uint8_t> wire;
-    wire.reserve(kTransportHeaderSize + ciphertext.size());
-    wire.push_back(4);
-    wire.push_back(0);
-    wire.push_back(0);
-    wire.push_back(0);
-    for (int i = 0; i < 4; ++i) {
-        wire.push_back(static_cast<uint8_t>((peer_index >> (i * 8)) & 0xFFu));
-    }
-    for (int i = 0; i < 8; ++i) {
-        wire.push_back(static_cast<uint8_t>((counter >> (i * 8)) & 0xFFu));
-    }
-    wire.insert(wire.end(), ciphertext.begin(), ciphertext.end());
     return wire;
 }
 
@@ -912,11 +1006,29 @@ bool open_transport_packet(
     }
     if (!replay.will_accept(counter)) return false;
 
-    if (!aead_open_counter(keys.recv_key, counter,
-                           wire + kTransportHeaderSize,
-                           wire_len - kTransportHeaderSize,
-                           nullptr, 0, out_plaintext)) {
-        return false;
+    const size_t ct_len = wire_len - kTransportHeaderSize;
+    if (keys.aead && keys.aead->recv_key_bound == keys.recv_key) {
+        const size_t pt_len = ct_len - kTagSize;
+        out_plaintext.resize(pt_len);
+        uint8_t nonce[12] = {0};
+        std::memcpy(nonce + 4, wire + 8, 8);
+        uint8_t dummy = 0;
+        uint8_t* out_ptr = pt_len > 0 ? out_plaintext.data() : &dummy;
+        size_t actual_len = 0;
+        if (EVP_AEAD_CTX_open(&keys.aead->recv_ctx,
+                              out_ptr, &actual_len, pt_len,
+                              nonce, sizeof(nonce),
+                              wire + kTransportHeaderSize, ct_len,
+                              nullptr, 0) != 1 ||
+            actual_len != pt_len) {
+            return false;
+        }
+    } else {
+        if (!aead_open_counter(keys.recv_key, counter,
+                               wire + kTransportHeaderSize, ct_len,
+                               nullptr, 0, out_plaintext)) {
+            return false;
+        }
     }
     replay.mark_accepted(counter);
     return true;

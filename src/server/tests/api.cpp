@@ -254,6 +254,11 @@ public:
         cv_.notify_all();
         return length;
     }
+    void close_write() override {
+        std::lock_guard<std::mutex> lock(m_);
+        closed_ = true;
+        cv_.notify_all();
+    }
 private:
     std::mutex m_;
     std::condition_variable cv_;

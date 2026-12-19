@@ -351,62 +351,42 @@ flowchart TB
 - TLS/加密栈：BoringSSL（CMake 构建期内联构建为 imported target）；BLAKE2s（WireGuard）按 RFC 7693 自实现（BoringSSL 无 blake2s）；lsquic（MIT）作 hy2 的 QUIC/HTTP3 栈。
 - 构建系统 CMake ≥ 3.20，C++20，AppleClang 21 已验证可用。
 
-## 6. 当前重写路线（阶段划分）
+## 6. 当前实现状态与数据面优化
 
 ```mermaid
-gantt
-    dateFormat YYYY-MM-DD
-    axisFormat %m-%d
-    section 核心骨架（已完成）
-    CMake 工程 + 领域类型 + 复制循环 :done1, 2026-12-18, 1d
-    section 服务端（已完成）
-    出站(原生+默认族选择) + 规则路由 :done2, after done1, 1d
-    SOCKS5 入站(noauth/password, TCP+UDP ASSOCIATE) :done3, after done2, 1d
-    多落地注册表 + landingPolicies + failover :done4, after done3, 1d
-    JSON 配置(landings/landingAccess 校验) :done5, after done4, 1d
-    DNS 模块(hsots/上游校验) :done6, after done5, 1d
-    section 协议移植（核心已落地）
-    ss2022 密码层+TCP入站 :done7, after done6, 1d
-    AnyTLS(TLS) 入站 :done8, after done7, 1d
-    mieru keygen/AEAD + TCP入站 :done9, after done8, 1d
-    hy2(QUIC/HTTP3, lsquic) 入站 :done10, after done9, 1d
-    vless 编码/Vision/REALITY/TLS13 会话引擎 :done11, after done10, 2d
-    wg Noise(BLAKE2s/KDF/AEAD/消息) :done12, after done11, 1d
-    openvpn+tcp 包层(reliable/ack/reset/分帧) :done13, after done12, 1d
-    section 集成与互通（进行中）
-    协议节点接入 Server 工厂 :now1, after done13, 2d
-    与官方客户端互通测试 :now2, after now1, 5d
-    gRPC API + FakeDNS :now3, after now1, 3d
+flowchart LR
+    P1["阶段1: 核心骨架与独立 DNS<br/>libkerlico-core / libkerlico-dns /<br/>libkerlico-outbound"] --> P2["阶段2: 十种入站 + 七种落地<br/>全部接入 Server 工厂与 gRPC API"]
+    P2 --> P3["阶段3: 海外多机跨实现互通<br/>Xray / sing-box / Hysteria2 /<br/>ss-rust / mita / WG / OpenVPN"]
+    P3 --> P4["阶段4: 全协议数据面性能优化<br/>Linux splice 零拷贝 / 零分配 AEAD /<br/>recvmmsg 批处理 / 环形缓冲"]
 ```
 
-核心密码/协议层已按官方实现校准并全部带单测（本机 ctest 22/22）；
-当前阶段是把各协议入站接入 Server 工厂与官方互通测试。
+全部 10 种服务端入站组合、7 种落地拨号器、VLESS `CommandMux (0x03 / XUDP)`、独立 `libkerlico-dns`（含 FakeDNS 与 UDP/TCP 监听）、嗅探与 gRPC 管理接口均已完成并通过本机 `ctest`（28/28）及海外多机跨实现分流测试。
 
-### 6.1 移植保真原则
+### 6.1 协议保真与数据面性能架构
 
-每一种协议组合的**线格式、握手、凭据语义都以官方实现为准，不凭空猜**：
+每一种协议组合的**线格式、握手、凭据语义都以官方实现为准，内部数据面针对高吞吐低 CPU/内存占用深度优化**：
 
-| 协议 | 权威参考 |
-|---|---|
-| ss2022 | Shadowsocks 2022 规范（SIP003 白皮书系列）与 shadowsocks-rust 实现 |
-| socks5 | RFC 1928 / RFC 1929 |
-| vless | Xray-core（协议定义、REALITY、Vision、XHTTP 全部对齐 Xray 行为） |
-| anytls | anytls 官方仓库（enfein/anytls），ShadowTLS 对齐 shadow-tls |
-| mieru | enfein/mieru 官方 `docs/protocol.md` |
-| hy2 | apernet/hysteria 官方协议文档 |
-| wg | RFC 8436/WireGuard 白皮书，用户态引擎对齐 boringtun 语义 |
-| openvpn | OpenVPN 2.x TCP 载体与 control/data 帧格式 |
+| 协议 | 权威线格式参考 | 数据面关键优化 |
+|---|---|---|
+| ss2022 | Shadowsocks 2022 规范与 shadowsocks-rust | 预分配帧缓冲单次 `send()`、32 KiB 预读直接解密至调用方、BLAKE3 上下文复用与 SIMD（AVX2/SSE4.1/NEON）、CoW 用户快照、`sendmsg` 零拼接 UDP 封装 |
+| socks5 | RFC 1928 / RFC 1929 | `InboundStream` 暴露底层 fd，Linux 下走内核 `splice()` 零拷贝管道；UDP `sendmsg` 双段 `iovec` 零拷贝封装 |
+| vless | Xray-core（VLESS / XUDP / REALITY / Vision / XHTTP） | Vision 进入 `kCommandDirect` 后自动切换至内核 `splice()` 零拷贝直通；32 KiB TLS 记录预读与原地 AEAD 加解密；连续环形缓冲替代逐字节队列 |
+| anytls | enfein/anytls、shadow-tls（v1/v2/v3） | `[7B 帧头 + 负载]` 合并单 TLS 记录写出、ShadowTLS v2/v3 `sendmsg` 零拼接 HMAC 帧与 64 位 XOR、有界环形接收缓冲即时归还空闲内存 |
+| mieru | enfein/mieru 官方 `docs/protocol.md` | 单 `HMAC_CTX` PBKDF2 与 2 分钟时间窗 AEAD 会话缓存、连续环形重组缓冲、TCP 段合并写出 |
+| hy2 | apernet/hysteria 官方协议文档 | 连续 2-span `RingBuffer` + `lsquic_stream_writev` 零拷贝刷写、16 MiB/6 MiB 流控窗口、Linux `recvmmsg`/`sendmmsg` 批量收发、64 位 Salamander 掩码 |
+| wg | RFC 8436 / WireGuard 白皮书 | `TransportKeys` 常驻缓存 `EVP_AEAD_CTX`、原地零分配 Type-4 封装、Linux `recvmmsg` 批量收包、64 位折叠校验和与有界 TCP 环形缓冲 |
+| openvpn | OpenVPN 2.x TCP 载体与 control/data 帧格式 | `EVP_AEAD_CTX_seal_scatter` 写入复用发送缓冲、TCP 接收缓冲原地切片解密、单次分配 L3+L4 包构造 |
 
-实现要求：
+核心出站与 DNS 热路径保证：
 
-1. **字节级一致**：与官方客户端/服务端互通是验收标准，每个协议都要有对官方实现的互通测试。
-2. **简洁清晰**：一种行为一条路径；不写第二套拨号、第二套路由。
-3. **高性能**：数据面零拷贝或单次拷贝；每连接两线程（双向复制）为基准形态，热路径无锁（计数用原子，注册表只在启动时变更）。
+1. **字节级互通**：外部任意官方客户端（`Xray`、`sing-box`、`Hysteria 2`、`shadowsocks-rust`、`mita`、`WireGuard`、`OpenVPN`）均可直连入站，且任意入站节点可按节点规则分流至第三方服务端创建的远端落地节点。
+2. **零拷贝与低内存驻留**：`Outbound` 在 Linux 上对支持直通描述符的 TCP 流启用 256 KiB 管道 `splice()` 零拷贝转发，并完整保留 TCP 半关闭（`close_write` / `SHUT_WR`）下行排空语义；用户态回退缓冲采用惰性 `thread_local` 复用，避免每连接线程栈常驻大缓冲。
+3. **无锁热路径**：节点规则在装载时预编译为二进制 CIDR、预编译正则与小写域名视图（`std::shared_mutex` 读共享）；流量统计通过 `thread_local` 8 槽 MRU 缓存无锁绑定原子计数器；DNS 与 FakeDNS 缓存均带硬上限防膨胀。
 
-## 7. 环境备忘（本机）
+## 7. 环境备忘（本机与跨平台构建）
 
-- AppleClang 21.0.0、C++20；本机无 brew/系统 OpenSSL；cmake 4.5.1 装在 `/tmp/kerlico-cmake`（所有 cargo/cmake 命令先 `export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH`）。
-- BoringSSL 已移至 `third_party/boringssl`，根 CMake 的 `cmake/BuildBoringSSL.cmake` 构建期内联构建并导出 `kerlico-crypto`/`kerlico-ssl` imported target。
-- lsquic（含 ls-qpack/ls-hpack 子模块）在 `third_party/lsquic`，`cmake/BuildLsquic.cmake` 以 BoringSSL 后端构建为 `kerlico-quic`；其 bin 工具需 libevent（本机无，测试用自写 lsquic 客户端替代）。
-- 验证：`cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build --output-on-failure`（当前 22/22 通过）。
+- AppleClang 21.0.0（macOS arm64）与 GCC 11+（Linux x86_64 / aarch64，glibc ≥ 2.34）、C++20；本机 cmake 装在 `/tmp/kerlico-cmake`（先 `export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH`）。
+- BoringSSL 位于 `third_party/boringssl`，`cmake/BuildBoringSSL.cmake` 构建期内联构建并导出 `kerlico-crypto`/`kerlico-ssl`。
+- lsquic（含 ls-qpack/ls-hpack）位于 `third_party/lsquic`，`cmake/BuildLsquic.cmake` 以 BoringSSL 后端构建为 `kerlico-quic`；BLAKE3 位于 `third_party/blake3`（按目标架构自动启用 x86 SIMD 或 ARM NEON）。
+- 验证：`cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build --output-on-failure`（当前 28/28 通过）。
 - 测试用证书由 configure 阶段 openssl 生成到 `build/testdata/`。

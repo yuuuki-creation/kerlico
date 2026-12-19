@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <bit>
 #include <cstring>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -51,15 +52,57 @@ uint32_t random_u32() {
 }
 
 uint32_t ones_complement_add(const uint8_t* data, size_t len, uint32_t sum = 0) {
-    size_t i = 0;
-    while (i + 1 < len) {
-        sum += (uint32_t(data[i]) << 8) | uint32_t(data[i + 1]);
-        i += 2;
+    if (data == nullptr || len == 0) return sum;
+    uint64_t acc = 0;
+    while (len >= 32) {
+        uint64_t w0, w1, w2, w3;
+        std::memcpy(&w0, data, 8);
+        std::memcpy(&w1, data + 8, 8);
+        std::memcpy(&w2, data + 16, 8);
+        std::memcpy(&w3, data + 24, 8);
+        acc += (w0 & 0xFFFFFFFFULL) + (w0 >> 32);
+        acc += (w1 & 0xFFFFFFFFULL) + (w1 >> 32);
+        acc += (w2 & 0xFFFFFFFFULL) + (w2 >> 32);
+        acc += (w3 & 0xFFFFFFFFULL) + (w3 >> 32);
+        data += 32;
+        len -= 32;
     }
-    if (i < len) {
-        sum += (uint32_t(data[i]) << 8);
+    while (len >= 8) {
+        uint64_t w;
+        std::memcpy(&w, data, 8);
+        acc += (w & 0xFFFFFFFFULL) + (w >> 32);
+        data += 8;
+        len -= 8;
     }
-    return sum;
+    if (len >= 4) {
+        uint32_t w;
+        std::memcpy(&w, data, 4);
+        acc += w;
+        data += 4;
+        len -= 4;
+    }
+    if (len >= 2) {
+        uint16_t w;
+        std::memcpy(&w, data, 2);
+        acc += w;
+        data += 2;
+        len -= 2;
+    }
+    if (len == 1) {
+        if constexpr (std::endian::native == std::endian::little) {
+            acc += uint64_t(data[0]);
+        } else {
+            acc += uint64_t(data[0]) << 8;
+        }
+    }
+    acc = (acc & 0xFFFFFFFFULL) + (acc >> 32);
+    acc = (acc & 0xFFFFFFFFULL) + (acc >> 32);
+    acc = (acc & 0xFFFFULL) + (acc >> 16);
+    acc = (acc & 0xFFFFULL) + (acc >> 16);
+    if constexpr (std::endian::native == std::endian::little) {
+        acc = ((acc & 0xFFULL) << 8) | ((acc >> 8) & 0xFFULL);
+    }
+    return sum + static_cast<uint32_t>(acc);
 }
 
 uint16_t fold_and_complement(uint32_t sum) {
@@ -88,13 +131,10 @@ uint16_t pseudo_header_checksum(const IpAddr& src, const IpAddr& dst,
     return fold_and_complement(sum);
 }
 
-std::vector<uint8_t> wrap_ip_header(const IpAddr& src, const IpAddr& dst,
-                                    uint8_t proto, const uint8_t* l4,
-                                    size_t l4_len, uint16_t ip_id) {
-    std::vector<uint8_t> pkt;
+void write_ip_header_in_place(uint8_t* pkt, const IpAddr& src, const IpAddr& dst,
+                              uint8_t proto, size_t l4_len, uint16_t ip_id) {
     if (src.is_v4()) {
         size_t total_len = 20 + l4_len;
-        pkt.resize(total_len, 0);
         pkt[0] = 0x45;
         pkt[1] = 0x00;
         pkt[2] = static_cast<uint8_t>((total_len >> 8) & 0xFFu);
@@ -105,16 +145,14 @@ std::vector<uint8_t> wrap_ip_header(const IpAddr& src, const IpAddr& dst,
         pkt[7] = 0x00;
         pkt[8] = 64;    // TTL
         pkt[9] = proto;
-        std::memcpy(pkt.data() + 12, src.bytes.data(), 4);
-        std::memcpy(pkt.data() + 16, dst.bytes.data(), 4);
-        uint16_t csum = fold_and_complement(ones_complement_add(pkt.data(), 20));
+        pkt[10] = 0;
+        pkt[11] = 0;
+        std::memcpy(pkt + 12, src.bytes.data(), 4);
+        std::memcpy(pkt + 16, dst.bytes.data(), 4);
+        uint16_t csum = fold_and_complement(ones_complement_add(pkt, 20));
         pkt[10] = static_cast<uint8_t>((csum >> 8) & 0xFFu);
         pkt[11] = static_cast<uint8_t>(csum & 0xFFu);
-        if (l4_len > 0 && l4 != nullptr) {
-            std::memcpy(pkt.data() + 20, l4, l4_len);
-        }
     } else {
-        pkt.resize(40 + l4_len, 0);
         pkt[0] = 0x60;
         pkt[1] = 0x00;
         pkt[2] = 0x00;
@@ -123,14 +161,135 @@ std::vector<uint8_t> wrap_ip_header(const IpAddr& src, const IpAddr& dst,
         pkt[5] = static_cast<uint8_t>(l4_len & 0xFFu);
         pkt[6] = proto;
         pkt[7] = 64;
-        std::memcpy(pkt.data() + 8, src.bytes.data(), 16);
-        std::memcpy(pkt.data() + 24, dst.bytes.data(), 16);
-        if (l4_len > 0 && l4 != nullptr) {
-            std::memcpy(pkt.data() + 40, l4, l4_len);
+        std::memcpy(pkt + 8, src.bytes.data(), 16);
+        std::memcpy(pkt + 24, dst.bytes.data(), 16);
+    }
+}
+
+std::vector<uint8_t> build_tcp_ip_packet_raw(const IpAddr& src_ip, uint16_t src_port,
+                                             const IpAddr& dst_ip, uint16_t dst_port,
+                                             uint32_t seq, uint32_t ack,
+                                             uint8_t flags, uint16_t window,
+                                             const uint8_t* opt_data, size_t opt_len,
+                                             const uint8_t* payload, size_t payload_len,
+                                             uint16_t ip_id) {
+    const size_t ip_hdr_len = src_ip.is_v4() ? 20 : 40;
+    const size_t actual_opt_len = (opt_data != nullptr) ? opt_len : 0;
+    const size_t padded_opts = (actual_opt_len + 3) & ~size_t(3);
+    const size_t tcp_hdr_len = 20 + padded_opts;
+    const size_t actual_payload_len = (payload != nullptr) ? payload_len : 0;
+    const size_t tcp_total = tcp_hdr_len + actual_payload_len;
+
+    std::vector<uint8_t> pkt;
+    pkt.reserve(ip_hdr_len + tcp_total);
+    pkt.resize(ip_hdr_len + tcp_hdr_len);
+
+    write_ip_header_in_place(pkt.data(), src_ip, dst_ip, kProtoTcp, tcp_total, ip_id);
+
+    uint8_t* tcp = pkt.data() + ip_hdr_len;
+    tcp[0] = static_cast<uint8_t>((src_port >> 8) & 0xFFu);
+    tcp[1] = static_cast<uint8_t>(src_port & 0xFFu);
+    tcp[2] = static_cast<uint8_t>((dst_port >> 8) & 0xFFu);
+    tcp[3] = static_cast<uint8_t>(dst_port & 0xFFu);
+    tcp[4] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
+    tcp[5] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
+    tcp[6] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+    tcp[7] = static_cast<uint8_t>(seq & 0xFFu);
+    tcp[8] = static_cast<uint8_t>((ack >> 24) & 0xFFu);
+    tcp[9] = static_cast<uint8_t>((ack >> 16) & 0xFFu);
+    tcp[10] = static_cast<uint8_t>((ack >> 8) & 0xFFu);
+    tcp[11] = static_cast<uint8_t>(ack & 0xFFu);
+    tcp[12] = static_cast<uint8_t>((tcp_hdr_len / 4) << 4);
+    tcp[13] = flags;
+    tcp[14] = static_cast<uint8_t>((window >> 8) & 0xFFu);
+    tcp[15] = static_cast<uint8_t>(window & 0xFFu);
+    tcp[16] = 0;
+    tcp[17] = 0;
+    tcp[18] = 0;
+    tcp[19] = 0;
+
+    if (actual_opt_len > 0) {
+        std::memcpy(tcp + 20, opt_data, actual_opt_len);
+        for (size_t i = actual_opt_len; i < padded_opts; ++i) {
+            tcp[20 + i] = 1;
         }
     }
+    if (actual_payload_len > 0) {
+        pkt.insert(pkt.end(), payload, payload + actual_payload_len);
+        tcp = pkt.data() + ip_hdr_len;
+    }
+
+    uint16_t csum = pseudo_header_checksum(src_ip, dst_ip, kProtoTcp, tcp, tcp_total);
+    tcp[16] = static_cast<uint8_t>((csum >> 8) & 0xFFu);
+    tcp[17] = static_cast<uint8_t>(csum & 0xFFu);
     return pkt;
 }
+
+class ByteRingBuffer {
+public:
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+
+    void append(const uint8_t* src, size_t len) {
+        if (len == 0 || src == nullptr) return;
+        ensure_capacity(size_ + len);
+        const size_t cap = buf_.size();
+        const size_t tail = (head_ + size_) & (cap - 1);
+        const size_t first = std::min(len, cap - tail);
+        std::memcpy(buf_.data() + tail, src, first);
+        if (len > first) {
+            std::memcpy(buf_.data(), src + first, len - first);
+        }
+        size_ += len;
+    }
+
+    size_t pop(uint8_t* dst, size_t len) {
+        const size_t n = std::min(len, size_);
+        if (n == 0) return 0;
+        const size_t cap = buf_.size();
+        if (dst != nullptr) {
+            const size_t first = std::min(n, cap - head_);
+            std::memcpy(dst, buf_.data() + head_, first);
+            if (n > first) {
+                std::memcpy(dst + first, buf_.data(), n - first);
+            }
+        }
+        head_ = (head_ + n) & (cap - 1);
+        size_ -= n;
+        if (size_ == 0) head_ = 0;
+        return n;
+    }
+
+    void release() {
+        std::vector<uint8_t>().swap(buf_);
+        head_ = 0;
+        size_ = 0;
+    }
+
+private:
+    void ensure_capacity(size_t needed) {
+        if (needed <= buf_.size()) return;
+        size_t new_cap = buf_.empty() ? 16'384 : buf_.size();
+        while (new_cap < needed) {
+            new_cap <<= 1;
+        }
+        std::vector<uint8_t> next(new_cap);
+        if (size_ > 0) {
+            const size_t cap = buf_.size();
+            const size_t first = std::min(size_, cap - head_);
+            std::memcpy(next.data(), buf_.data() + head_, first);
+            if (size_ > first) {
+                std::memcpy(next.data() + first, buf_.data(), size_ - first);
+            }
+        }
+        buf_ = std::move(next);
+        head_ = 0;
+    }
+
+    std::vector<uint8_t> buf_;
+    size_t head_{0};
+    size_t size_{0};
+};
 
 struct ParsedIpPacket {
     IpAddr src{};
@@ -336,23 +495,36 @@ std::vector<uint8_t> build_udp_ip_packet(const IpAddr& src_ip, uint16_t src_port
                                          const IpAddr& dst_ip, uint16_t dst_port,
                                          const uint8_t* payload, size_t payload_len,
                                          uint16_t ip_id) {
-    size_t udp_len = 8 + payload_len;
-    std::vector<uint8_t> udp(udp_len, 0);
+    const size_t ip_hdr_len = src_ip.is_v4() ? 20 : 40;
+    const size_t actual_payload_len = (payload != nullptr) ? payload_len : 0;
+    const size_t udp_len = 8 + actual_payload_len;
+
+    std::vector<uint8_t> pkt;
+    pkt.reserve(ip_hdr_len + udp_len);
+    pkt.resize(ip_hdr_len + 8);
+
+    write_ip_header_in_place(pkt.data(), src_ip, dst_ip, kProtoUdp, udp_len, ip_id);
+
+    uint8_t* udp = pkt.data() + ip_hdr_len;
     udp[0] = static_cast<uint8_t>((src_port >> 8) & 0xFFu);
     udp[1] = static_cast<uint8_t>(src_port & 0xFFu);
     udp[2] = static_cast<uint8_t>((dst_port >> 8) & 0xFFu);
     udp[3] = static_cast<uint8_t>(dst_port & 0xFFu);
     udp[4] = static_cast<uint8_t>((udp_len >> 8) & 0xFFu);
     udp[5] = static_cast<uint8_t>(udp_len & 0xFFu);
-    if (payload_len > 0 && payload != nullptr) {
-        std::memcpy(udp.data() + 8, payload, payload_len);
+    udp[6] = 0;
+    udp[7] = 0;
+
+    if (actual_payload_len > 0) {
+        pkt.insert(pkt.end(), payload, payload + actual_payload_len);
+        udp = pkt.data() + ip_hdr_len;
     }
-    uint16_t csum = pseudo_header_checksum(src_ip, dst_ip, kProtoUdp,
-                                           udp.data(), udp.size());
+
+    uint16_t csum = pseudo_header_checksum(src_ip, dst_ip, kProtoUdp, udp, udp_len);
     if (csum == 0) csum = 0xFFFFu;
     udp[6] = static_cast<uint8_t>((csum >> 8) & 0xFFu);
     udp[7] = static_cast<uint8_t>(csum & 0xFFu);
-    return wrap_ip_header(src_ip, dst_ip, kProtoUdp, udp.data(), udp.size(), ip_id);
+    return pkt;
 }
 
 std::vector<uint8_t> build_tcp_ip_packet(const IpAddr& src_ip, uint16_t src_port,
@@ -362,43 +534,10 @@ std::vector<uint8_t> build_tcp_ip_packet(const IpAddr& src_ip, uint16_t src_port
                                          const std::vector<uint8_t>& options,
                                          const uint8_t* payload, size_t payload_len,
                                          uint16_t ip_id) {
-    size_t padded_opts = (options.size() + 3) & ~size_t(3);
-    size_t tcp_hdr_len = 20 + padded_opts;
-    size_t tcp_total = tcp_hdr_len + payload_len;
-    std::vector<uint8_t> tcp(tcp_total, 0);
-
-    tcp[0] = static_cast<uint8_t>((src_port >> 8) & 0xFFu);
-    tcp[1] = static_cast<uint8_t>(src_port & 0xFFu);
-    tcp[2] = static_cast<uint8_t>((dst_port >> 8) & 0xFFu);
-    tcp[3] = static_cast<uint8_t>(dst_port & 0xFFu);
-    tcp[4] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
-    tcp[5] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
-    tcp[6] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
-    tcp[7] = static_cast<uint8_t>(seq & 0xFFu);
-    tcp[8] = static_cast<uint8_t>((ack >> 24) & 0xFFu);
-    tcp[9] = static_cast<uint8_t>((ack >> 16) & 0xFFu);
-    tcp[10] = static_cast<uint8_t>((ack >> 8) & 0xFFu);
-    tcp[11] = static_cast<uint8_t>(ack & 0xFFu);
-    tcp[12] = static_cast<uint8_t>((tcp_hdr_len / 4) << 4);
-    tcp[13] = flags;
-    tcp[14] = static_cast<uint8_t>((window >> 8) & 0xFFu);
-    tcp[15] = static_cast<uint8_t>(window & 0xFFu);
-
-    if (!options.empty()) {
-        std::memcpy(tcp.data() + 20, options.data(), options.size());
-        for (size_t i = options.size(); i < padded_opts; ++i) {
-            tcp[20 + i] = 1;
-        }
-    }
-    if (payload_len > 0 && payload != nullptr) {
-        std::memcpy(tcp.data() + tcp_hdr_len, payload, payload_len);
-    }
-
-    uint16_t csum = pseudo_header_checksum(src_ip, dst_ip, kProtoTcp,
-                                           tcp.data(), tcp.size());
-    tcp[16] = static_cast<uint8_t>((csum >> 8) & 0xFFu);
-    tcp[17] = static_cast<uint8_t>(csum & 0xFFu);
-    return wrap_ip_header(src_ip, dst_ip, kProtoTcp, tcp.data(), tcp.size(), ip_id);
+    return build_tcp_ip_packet_raw(src_ip, src_port, dst_ip, dst_port,
+                                   seq, ack, flags, window,
+                                   options.data(), options.size(),
+                                   payload, payload_len, ip_id);
 }
 
 // --------------------------------------------------------------- UdpFlow ---
@@ -433,6 +572,9 @@ public:
                 std::memcpy(buffer, front.data(), n);
             }
             rx_queue_.pop_front();
+            if (rx_queue_.empty() && closed_) {
+                std::deque<std::vector<uint8_t>>().swap(rx_queue_);
+            }
             last_active_ = std::chrono::steady_clock::now();
             return n;
         }
@@ -470,7 +612,9 @@ public:
             closed_ = true;
             if (abort_flag) {
                 aborted_ = true;
-                rx_queue_.clear();
+                std::deque<std::vector<uint8_t>>().swap(rx_queue_);
+            } else if (rx_queue_.empty()) {
+                std::deque<std::vector<uint8_t>>().swap(rx_queue_);
             }
         }
         cv_.notify_all();
@@ -548,12 +692,15 @@ public:
         uint32_t seq{0};
         uint8_t flags{0};
         std::vector<uint8_t> payload;
+        size_t offset{0};
         std::chrono::steady_clock::time_point sent_at{};
         uint32_t rto_ms{200};
         int retries{0};
 
+        const uint8_t* payload_data() const { return payload.data() + offset; }
+        size_t payload_len() const { return payload.size() - offset; }
         size_t seq_len() const {
-            return payload.size() + ((flags & kTcpFin) ? 1u : 0u);
+            return payload_len() + ((flags & kTcpFin) ? 1u : 0u);
         }
     };
 
@@ -724,16 +871,14 @@ public:
                 auto& front = tx_unacked_.front();
                 uint32_t end_seq = front.seq + static_cast<uint32_t>(front.seq_len());
                 if (seq_le(end_seq, snd_una_)) {
+                    size_t plen = front.payload_len();
                     in_flight_bytes_ =
-                        (in_flight_bytes_ >= front.payload.size())
-                            ? (in_flight_bytes_ - front.payload.size())
-                            : 0;
+                        (in_flight_bytes_ >= plen) ? (in_flight_bytes_ - plen) : 0;
                     tx_unacked_.pop_front();
-                } else if (seq_gt(snd_una_, front.seq) && !front.payload.empty()) {
+                } else if (seq_gt(snd_una_, front.seq) && front.payload_len() > 0) {
                     size_t acked = static_cast<size_t>(snd_una_ - front.seq);
-                    if (acked < front.payload.size()) {
-                        front.payload.erase(front.payload.begin(),
-                                            front.payload.begin() + static_cast<ptrdiff_t>(acked));
+                    if (acked < front.payload_len()) {
+                        front.offset += acked;
                         front.seq = snd_una_;
                         in_flight_bytes_ =
                             (in_flight_bytes_ >= acked) ? (in_flight_bytes_ - acked) : 0;
@@ -742,6 +887,9 @@ public:
                 } else {
                     break;
                 }
+            }
+            if (fin_queued_ && tx_unacked_.empty()) {
+                std::deque<TxSeg>().swap(tx_unacked_);
             }
             write_cv_.notify_all();
         } else if (seq_gt(seg.ack, snd_nxt_)) {
@@ -791,7 +939,7 @@ public:
             size_t accept_len = std::min(pay_len, avail_wnd);
             if (accept_len < pay_len) has_fin = false;
             if (accept_len > 0) {
-                rcv_buf_.insert(rcv_buf_.end(), pay, pay + accept_len);
+                rcv_buf_.append(pay, accept_len);
                 rcv_nxt_ += static_cast<uint32_t>(accept_len);
             }
             if (has_fin) {
@@ -852,18 +1000,9 @@ public:
             size_t unread = unread_bytes_locked();
             if (unread > 0) {
                 size_t prev_wnd = available_rcv_window_locked();
-                n = std::min(capacity, unread);
-                if (n > 0 && buffer != nullptr) {
-                    std::memcpy(buffer, rcv_buf_.data() + rcv_offset_, n);
-                }
-                rcv_offset_ += n;
-                if (rcv_offset_ == rcv_buf_.size()) {
-                    rcv_buf_.clear();
-                    rcv_offset_ = 0;
-                } else if (rcv_offset_ >= 32768) {
-                    rcv_buf_.erase(rcv_buf_.begin(),
-                                   rcv_buf_.begin() + static_cast<ptrdiff_t>(rcv_offset_));
-                    rcv_offset_ = 0;
+                n = rcv_buf_.pop(buffer, std::min(capacity, unread));
+                if (rcv_buf_.empty() && (peer_eof_ || aborted_ || state_ == State::Closed)) {
+                    rcv_buf_.release();
                 }
                 size_t new_wnd = available_rcv_window_locked();
                 if (prev_wnd < static_cast<size_t>(2 * local_mss_) &&
@@ -872,8 +1011,10 @@ public:
                     wnd_update_ack = build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck);
                 }
             } else if (aborted_ || state_ == State::Closed) {
+                rcv_buf_.release();
                 throw OpenError(OpenError::Kind::Transport);
             } else {
+                rcv_buf_.release();
                 return 0;
             }
         }
@@ -901,6 +1042,7 @@ public:
 
                 auto now = std::chrono::steady_clock::now();
                 last_active_ = now;
+                batch.reserve((length - sent) / std::max<size_t>(1, peer_mss_) + 1);
                 while (sent < length && in_flight_bytes_ < send_budget_locked()) {
                     size_t budget = send_budget_locked() - in_flight_bytes_;
                     size_t chunk = std::min({length - sent,
@@ -985,7 +1127,13 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ == State::Closed) return true;
         if (state_ == State::TimeWait) {
-            return (now - closed_at_) >= std::chrono::milliseconds(500);
+            if ((now - closed_at_) >= std::chrono::milliseconds(500)) {
+                if (rcv_buf_.empty()) rcv_buf_.release();
+                std::vector<OooSeg>().swap(ooo_segs_);
+                std::deque<TxSeg>().swap(tx_unacked_);
+                return true;
+            }
+            return false;
         }
         if (now - last_active_ > std::chrono::seconds(300)) {
             mark_aborted_locked();
@@ -1035,7 +1183,7 @@ private:
           last_active_(std::chrono::steady_clock::now()) {}
 
     size_t unread_bytes_locked() const {
-        return rcv_buf_.size() >= rcv_offset_ ? (rcv_buf_.size() - rcv_offset_) : 0;
+        return rcv_buf_.size();
     }
 
     size_t available_rcv_window_locked() const {
@@ -1058,11 +1206,15 @@ private:
         if (peer_eof_) return;
         peer_eof_ = true;
         rcv_nxt_ += 1;
-        ooo_segs_.clear();
+        std::vector<OooSeg>().swap(ooo_segs_);
+        if (rcv_buf_.empty()) {
+            rcv_buf_.release();
+        }
         if (state_ == State::Established) {
             state_ = State::CloseWait;
         } else if (state_ == State::FinWait) {
             if (tx_unacked_.empty()) {
+                std::deque<TxSeg>().swap(tx_unacked_);
                 state_ = State::TimeWait;
                 closed_at_ = std::chrono::steady_clock::now();
             } else {
@@ -1080,9 +1232,7 @@ private:
                     uint32_t overlap = rcv_nxt_ - it->seq;
                     if (overlap < it->payload.size()) {
                         size_t rem = it->payload.size() - overlap;
-                        rcv_buf_.insert(rcv_buf_.end(),
-                                        it->payload.begin() + static_cast<ptrdiff_t>(overlap),
-                                        it->payload.end());
+                        rcv_buf_.append(it->payload.data() + overlap, rem);
                         rcv_nxt_ += static_cast<uint32_t>(rem);
                     }
                     bool fin = it->has_fin &&
@@ -1100,8 +1250,9 @@ private:
         aborted_ = true;
         state_ = State::Closed;
         closed_at_ = std::chrono::steady_clock::now();
-        tx_unacked_.clear();
-        ooo_segs_.clear();
+        rcv_buf_.release();
+        std::deque<TxSeg>().swap(tx_unacked_);
+        std::vector<OooSeg>().swap(ooo_segs_);
         in_flight_bytes_ = 0;
         connect_cv_.notify_all();
         read_cv_.notify_all();
@@ -1111,42 +1262,38 @@ private:
     std::vector<uint8_t> build_syn_packet_locked(bool is_ack) {
         uint16_t syn_wnd = static_cast<uint16_t>(
             std::min<size_t>(available_rcv_window_locked(), 65535));
-        std::vector<uint8_t> opts = {
+        uint8_t opts[8] = {
             2, 4,
             static_cast<uint8_t>((local_mss_ >> 8) & 0xFFu),
             static_cast<uint8_t>(local_mss_ & 0xFFu),
+            1, 3, 3, rcv_ws_,
         };
-        if (use_ws_) {
-            opts.push_back(1);
-            opts.push_back(3);
-            opts.push_back(3);
-            opts.push_back(rcv_ws_);
-        }
+        size_t opts_len = use_ws_ ? 8 : 4;
         uint16_t ip_id = owner_.next_ip_id_.fetch_add(1, std::memory_order_relaxed);
         uint8_t flags = is_ack ? (kTcpSyn | kTcpAck) : kTcpSyn;
         uint32_t ack = is_ack ? rcv_nxt_ : 0;
-        return build_tcp_ip_packet(tuple_.dst_ip, tuple_.dst_port,
-                                   tuple_.src_ip, tuple_.src_port,
-                                   iss_, ack, flags, syn_wnd,
-                                   opts, nullptr, 0, ip_id);
+        return build_tcp_ip_packet_raw(tuple_.dst_ip, tuple_.dst_port,
+                                       tuple_.src_ip, tuple_.src_port,
+                                       iss_, ack, flags, syn_wnd,
+                                       opts, opts_len, nullptr, 0, ip_id);
     }
 
     std::vector<uint8_t> build_ctrl_packet_locked(uint32_t seq, uint32_t ack, uint8_t flags) {
         uint16_t wnd = (flags & kTcpRst) ? 0 : scaled_rcv_window_locked();
         uint16_t ip_id = owner_.next_ip_id_.fetch_add(1, std::memory_order_relaxed);
-        return build_tcp_ip_packet(tuple_.dst_ip, tuple_.dst_port,
-                                   tuple_.src_ip, tuple_.src_port,
-                                   seq, ack, flags, wnd,
-                                   {}, nullptr, 0, ip_id);
+        return build_tcp_ip_packet_raw(tuple_.dst_ip, tuple_.dst_port,
+                                       tuple_.src_ip, tuple_.src_port,
+                                       seq, ack, flags, wnd,
+                                       nullptr, 0, nullptr, 0, ip_id);
     }
 
     std::vector<uint8_t> build_data_packet_locked(const TxSeg& seg) {
         uint16_t wnd = scaled_rcv_window_locked();
         uint16_t ip_id = owner_.next_ip_id_.fetch_add(1, std::memory_order_relaxed);
-        return build_tcp_ip_packet(tuple_.dst_ip, tuple_.dst_port,
-                                   tuple_.src_ip, tuple_.src_port,
-                                   seg.seq, rcv_nxt_, seg.flags, wnd,
-                                   {}, seg.payload.data(), seg.payload.size(), ip_id);
+        return build_tcp_ip_packet_raw(tuple_.dst_ip, tuple_.dst_port,
+                                       tuple_.src_ip, tuple_.src_port,
+                                       seg.seq, rcv_nxt_, seg.flags, wnd,
+                                       nullptr, 0, seg.payload_data(), seg.payload_len(), ip_id);
     }
 
     UserSpaceStack& owner_;
@@ -1175,8 +1322,7 @@ private:
     uint32_t syn_rto_ms_{250};
     int syn_retries_{0};
 
-    std::vector<uint8_t> rcv_buf_;
-    size_t rcv_offset_{0};
+    ByteRingBuffer rcv_buf_;
     std::vector<OooSeg> ooo_segs_;
     std::deque<TxSeg> tx_unacked_;
     size_t in_flight_bytes_{0};
@@ -1248,30 +1394,37 @@ void UserSpaceStack::handle_icmp(uint64_t peer_id, const IpAddr& src_ip,
     if (proto == kProtoIcmpV4 && src_ip.is_v4()) {
         if (l4[0] != 8 || l4[1] != 0) return;
         if (fold_and_complement(ones_complement_add(l4, l4_len)) != 0) return;
-        std::vector<uint8_t> reply(l4, l4 + l4_len);
+        uint16_t ip_id = next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+        std::vector<uint8_t> pkt;
+        pkt.reserve(20 + l4_len);
+        pkt.resize(20);
+        pkt.insert(pkt.end(), l4, l4 + l4_len);
+        write_ip_header_in_place(pkt.data(), dst_ip, src_ip, kProtoIcmpV4, l4_len, ip_id);
+        uint8_t* reply = pkt.data() + 20;
         reply[0] = 0;
         reply[2] = 0;
         reply[3] = 0;
-        uint16_t csum = fold_and_complement(ones_complement_add(reply.data(), reply.size()));
+        uint16_t csum = fold_and_complement(ones_complement_add(reply, l4_len));
         reply[2] = static_cast<uint8_t>((csum >> 8) & 0xFFu);
         reply[3] = static_cast<uint8_t>(csum & 0xFFu);
-        uint16_t ip_id = next_ip_id_.fetch_add(1, std::memory_order_relaxed);
-        send_fn_(peer_id, wrap_ip_header(dst_ip, src_ip, kProtoIcmpV4,
-                                         reply.data(), reply.size(), ip_id));
+        send_fn_(peer_id, std::move(pkt));
     } else if (proto == kProtoIcmpV6 && src_ip.is_v6()) {
         if (l4[0] != 128 || l4[1] != 0) return;
         if (pseudo_header_checksum(src_ip, dst_ip, kProtoIcmpV6, l4, l4_len) != 0) return;
-        std::vector<uint8_t> reply(l4, l4 + l4_len);
+        uint16_t ip_id = next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+        std::vector<uint8_t> pkt;
+        pkt.reserve(40 + l4_len);
+        pkt.resize(40);
+        pkt.insert(pkt.end(), l4, l4 + l4_len);
+        write_ip_header_in_place(pkt.data(), dst_ip, src_ip, kProtoIcmpV6, l4_len, ip_id);
+        uint8_t* reply = pkt.data() + 40;
         reply[0] = 129;
         reply[2] = 0;
         reply[3] = 0;
-        uint16_t csum = pseudo_header_checksum(dst_ip, src_ip, kProtoIcmpV6,
-                                               reply.data(), reply.size());
+        uint16_t csum = pseudo_header_checksum(dst_ip, src_ip, kProtoIcmpV6, reply, l4_len);
         reply[2] = static_cast<uint8_t>((csum >> 8) & 0xFFu);
         reply[3] = static_cast<uint8_t>(csum & 0xFFu);
-        uint16_t ip_id = next_ip_id_.fetch_add(1, std::memory_order_relaxed);
-        send_fn_(peer_id, wrap_ip_header(dst_ip, src_ip, kProtoIcmpV6,
-                                         reply.data(), reply.size(), ip_id));
+        send_fn_(peer_id, std::move(pkt));
     }
 }
 
@@ -1346,18 +1499,18 @@ void UserSpaceStack::handle_tcp(uint64_t peer_id, const IpAddr& src_ip,
         } else if (!(seg->flags & kTcpRst)) {
             uint16_t ip_id = next_ip_id_.fetch_add(1, std::memory_order_relaxed);
             if (seg->flags & kTcpAck) {
-                immediate_rst = build_tcp_ip_packet(dst_ip, seg->dst_port,
-                                                    src_ip, seg->src_port,
-                                                    seg->ack, 0, kTcpRst, 0,
-                                                    {}, nullptr, 0, ip_id);
+                immediate_rst = build_tcp_ip_packet_raw(dst_ip, seg->dst_port,
+                                                        src_ip, seg->src_port,
+                                                        seg->ack, 0, kTcpRst, 0,
+                                                        nullptr, 0, nullptr, 0, ip_id);
             } else {
                 uint32_t ack = seg->seq + static_cast<uint32_t>(seg->payload_len) +
                                ((seg->flags & kTcpSyn) ? 1u : 0u) +
                                ((seg->flags & kTcpFin) ? 1u : 0u);
-                immediate_rst = build_tcp_ip_packet(dst_ip, seg->dst_port,
-                                                    src_ip, seg->src_port,
-                                                    0, ack, kTcpRst | kTcpAck, 0,
-                                                    {}, nullptr, 0, ip_id);
+                immediate_rst = build_tcp_ip_packet_raw(dst_ip, seg->dst_port,
+                                                        src_ip, seg->src_port,
+                                                        0, ack, kTcpRst | kTcpAck, 0,
+                                                        nullptr, 0, nullptr, 0, ip_id);
             }
         }
     }
@@ -1388,6 +1541,7 @@ void UserSpaceStack::tick() {
     std::vector<std::pair<FlowTuple, std::shared_ptr<UdpFlow>>> udp_list;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (tcp_conns_.empty() && udp_flows_.empty()) return;
         tcp_list.reserve(tcp_conns_.size());
         for (const auto& kv : tcp_conns_) tcp_list.push_back(kv);
         udp_list.reserve(udp_flows_.size());

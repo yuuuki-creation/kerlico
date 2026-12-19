@@ -785,19 +785,20 @@ struct OpenVpnInbound::Impl {
         std::mutex carrier_tx_mutex;
         bool carrier_tx_failed = false;
         openvpn::DataChannelCipher data_cipher;
+        std::vector<uint8_t> tx_wire_buf_;
+        tx_wire_buf_.reserve(std::max<size_t>(2048, static_cast<size_t>(mtu_) + 64));
+        std::vector<uint8_t> rx_plain_buf_;
+        rx_plain_buf_.reserve(std::max<size_t>(2048, static_cast<size_t>(mtu_) + 64));
+
         auto last_rx_time = std::chrono::steady_clock::now();
         auto last_tx_time = last_rx_time;
         auto handshake_deadline = last_rx_time + std::chrono::seconds(kHandshakeTimeoutSec);
 
-        auto send_raw_frame = [&](const uint8_t* frame_body, size_t frame_len) -> bool {
-            if (frame_len == 0 || frame_len > openvpn::kMaxTcpFrameSize) return false;
-            auto wire = openvpn::frame_tcp_packet(frame_body, frame_len);
-            std::lock_guard<std::mutex> lock(carrier_tx_mutex);
+        auto send_wire_locked = [&](const uint8_t* data, size_t len) -> bool {
             if (carrier_tx_failed) return false;
             size_t sent = 0;
-            while (sent < wire.size()) {
-                ssize_t w = ::send(client_fd, wire.data() + sent,
-                                   wire.size() - sent, send_no_sig());
+            while (sent < len) {
+                ssize_t w = ::send(client_fd, data + sent, len - sent, send_no_sig());
                 if (w <= 0) {
                     carrier_tx_failed = true;
                     ::shutdown(client_fd, SHUT_RDWR);
@@ -807,6 +808,17 @@ struct OpenVpnInbound::Impl {
             }
             last_tx_time = std::chrono::steady_clock::now();
             return true;
+        };
+
+        auto send_raw_frame = [&](const uint8_t* frame_body, size_t frame_len) -> bool {
+            if (frame_len == 0 || frame_len > openvpn::kMaxTcpFrameSize) return false;
+            std::lock_guard<std::mutex> lock(carrier_tx_mutex);
+            if (carrier_tx_failed) return false;
+            tx_wire_buf_.resize(2 + frame_len);
+            tx_wire_buf_[0] = static_cast<uint8_t>((frame_len >> 8) & 0xFFu);
+            tx_wire_buf_[1] = static_cast<uint8_t>(frame_len & 0xFFu);
+            std::memcpy(tx_wire_buf_.data() + 2, frame_body, frame_len);
+            return send_wire_locked(tx_wire_buf_.data(), tx_wire_buf_.size());
         };
 
         auto send_ctrl_packet = [&](uint8_t opcode,
@@ -858,26 +870,12 @@ struct OpenVpnInbound::Impl {
                     (user && user->revoked.load(std::memory_order_acquire))) {
                     return;
                 }
-                std::vector<uint8_t> wire;
-                {
-                    std::lock_guard<std::mutex> lock(carrier_tx_mutex);
-                    if (carrier_tx_failed) return;
-                    auto sealed = data_cipher.seal(ip_pkt.data(), ip_pkt.size());
-                    if (!sealed.has_value()) return;
-                    wire = openvpn::frame_tcp_packet(sealed->data(), sealed->size());
-                    size_t sent = 0;
-                    while (sent < wire.size()) {
-                        ssize_t w = ::send(client_fd, wire.data() + sent,
-                                           wire.size() - sent, send_no_sig());
-                        if (w <= 0) {
-                            carrier_tx_failed = true;
-                            ::shutdown(client_fd, SHUT_RDWR);
-                            return;
-                        }
-                        sent += static_cast<size_t>(w);
-                    }
-                    last_tx_time = std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lock(carrier_tx_mutex);
+                if (carrier_tx_failed) return;
+                if (!data_cipher.seal_tcp_frame(ip_pkt.data(), ip_pkt.size(), tx_wire_buf_)) {
+                    return;
                 }
+                (void)send_wire_locked(tx_wire_buf_.data(), tx_wire_buf_.size());
             },
             [&](uint64_t /*peer_id*/, Destination dest,
                 std::shared_ptr<openvpn::stack::TunnelStream> stream) {
@@ -934,6 +932,7 @@ struct OpenVpnInbound::Impl {
 
         std::vector<uint8_t> tcp_rx_buf;
         tcp_rx_buf.reserve(32 * 1024);
+        size_t tcp_rx_offset = 0;
         auto last_tick = std::chrono::steady_clock::now();
 
         while (!stopping_.load(std::memory_order_relaxed) &&
@@ -958,22 +957,11 @@ struct OpenVpnInbound::Impl {
                 }
                 if (now - tx_snap >= std::chrono::seconds(kKeepaliveIntervalSec)) {
                     std::lock_guard<std::mutex> lock(carrier_tx_mutex);
-                    auto ping_frame = data_cipher.seal(openvpn::kOpenVpnPingBytes.data(),
-                                                       openvpn::kOpenVpnPingBytes.size());
-                    if (ping_frame.has_value() && !carrier_tx_failed) {
-                        auto wire = openvpn::frame_tcp_packet(ping_frame->data(),
-                                                              ping_frame->size());
-                        size_t sent = 0;
-                        while (sent < wire.size()) {
-                            ssize_t w = ::send(client_fd, wire.data() + sent,
-                                               wire.size() - sent, send_no_sig());
-                            if (w <= 0) {
-                                carrier_tx_failed = true;
-                                break;
-                            }
-                            sent += static_cast<size_t>(w);
-                        }
-                        last_tx_time = now;
+                    if (!carrier_tx_failed &&
+                        data_cipher.seal_tcp_frame(openvpn::kOpenVpnPingBytes.data(),
+                                                   openvpn::kOpenVpnPingBytes.size(),
+                                                   tx_wire_buf_)) {
+                        (void)send_wire_locked(tx_wire_buf_.data(), tx_wire_buf_.size());
                     }
                     if (carrier_tx_failed) break;
                 }
@@ -998,51 +986,63 @@ struct OpenVpnInbound::Impl {
             }
 
             if (rc > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
-                uint8_t chunk[16384];
-                ssize_t n = ::recv(client_fd, chunk, sizeof(chunk), 0);
-                if (n <= 0) break;
-                tcp_rx_buf.insert(tcp_rx_buf.end(), chunk, chunk + n);
-
-                size_t offset = 0;
-                auto frames = openvpn::split_tcp_frames(tcp_rx_buf.data(),
-                                                        tcp_rx_buf.size(), offset);
-                if (!frames.has_value()) break;
-                if (offset > 0) {
-                    tcp_rx_buf.erase(tcp_rx_buf.begin(),
-                                     tcp_rx_buf.begin() + static_cast<ptrdiff_t>(offset));
+                if (tcp_rx_offset == tcp_rx_buf.size()) {
+                    tcp_rx_buf.clear();
+                    tcp_rx_offset = 0;
+                } else if (tcp_rx_offset >= 16384) {
+                    const size_t rem = tcp_rx_buf.size() - tcp_rx_offset;
+                    std::memmove(tcp_rx_buf.data(), tcp_rx_buf.data() + tcp_rx_offset, rem);
+                    tcp_rx_buf.resize(rem);
+                    tcp_rx_offset = 0;
                 }
+                const size_t prev_end = tcp_rx_buf.size();
+                if (prev_end > 2 * openvpn::kMaxTcpFrameSize) break;
+                tcp_rx_buf.resize(prev_end + 16384);
+                ssize_t n = ::recv(client_fd, tcp_rx_buf.data() + prev_end, 16384, 0);
+                if (n <= 0) break;
+                tcp_rx_buf.resize(prev_end + static_cast<size_t>(n));
 
                 bool fatal = false;
-                for (auto& frame : *frames) {
-                    if (frame.empty()) continue;
-                    uint8_t op = frame[0] >> openvpn::kOpcodeShift;
+                while (tcp_rx_buf.size() - tcp_rx_offset >= 2) {
+                    const uint8_t* hdr_ptr = tcp_rx_buf.data() + tcp_rx_offset;
+                    const size_t frame_len = (size_t(hdr_ptr[0]) << 8) | size_t(hdr_ptr[1]);
+                    if (frame_len == 0 || frame_len > openvpn::kMaxTcpFrameSize) {
+                        fatal = true;
+                        break;
+                    }
+                    if (tcp_rx_buf.size() - tcp_rx_offset < 2 + frame_len) {
+                        break;
+                    }
+                    const uint8_t* frame_ptr = hdr_ptr + 2;
+                    tcp_rx_offset += 2 + frame_len;
+
+                    uint8_t op = frame_ptr[0] >> openvpn::kOpcodeShift;
 
                     if (op == openvpn::DataV2) {
                         if (phase != Phase::DataActive) continue;
-                        auto plain = data_cipher.open(frame.data(), frame.size());
-                        if (!plain.has_value()) continue;
+                        if (!data_cipher.open(frame_ptr, frame_len, rx_plain_buf_)) continue;
                         last_rx_time = std::chrono::steady_clock::now();
 
-                        if (plain->size() == openvpn::kOpenVpnPingBytes.size() &&
-                            std::memcmp(plain->data(), openvpn::kOpenVpnPingBytes.data(),
+                        if (rx_plain_buf_.size() == openvpn::kOpenVpnPingBytes.size() &&
+                            std::memcmp(rx_plain_buf_.data(), openvpn::kOpenVpnPingBytes.data(),
                                         openvpn::kOpenVpnPingBytes.size()) == 0) {
                             continue;
                         }
-                        if (plain->empty() || plain->size() > mtu_) continue;
+                        if (rx_plain_buf_.empty() || rx_plain_buf_.size() > mtu_) continue;
 
                         openvpn::stack::IpAddr src_ip, dst_ip;
-                        if (!openvpn::stack::inspect_ip_packet(*plain, src_ip, dst_ip)) {
+                        if (!openvpn::stack::inspect_ip_packet(rx_plain_buf_, src_ip, dst_ip)) {
                             continue;
                         }
                         if (src_ip.is_v4() && src_ip != client_ip_addr) {
                             continue;
                         }
-                        stack.receive_ip_packet(0, plain->data(), plain->size());
+                        stack.receive_ip_packet(0, rx_plain_buf_.data(), rx_plain_buf_.size());
                         continue;
                     }
 
                     // Control packet handling.
-                    auto ctrl = openvpn::WireControlPacket::unmarshal(frame.data(), frame.size());
+                    auto ctrl = openvpn::WireControlPacket::unmarshal(frame_ptr, frame_len);
                     if (!ctrl.has_value()) {
                         fatal = true;
                         break;
@@ -1340,6 +1340,10 @@ struct OpenVpnInbound::Impl {
                             }
                         }
                     }
+                }
+                if (tcp_rx_offset == tcp_rx_buf.size()) {
+                    tcp_rx_buf.clear();
+                    tcp_rx_offset = 0;
                 }
                 if (fatal) break;
             }

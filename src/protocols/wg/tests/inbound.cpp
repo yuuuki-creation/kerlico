@@ -15,6 +15,7 @@
 
 #include <arpa/inet.h>
 #include <atomic>
+#undef NDEBUG
 #include <cassert>
 #include <cstdio>
 #include <cstring>

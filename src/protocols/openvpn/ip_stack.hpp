@@ -81,6 +81,7 @@ std::vector<uint8_t> build_tcp_ip_packet(const IpAddr& src_ip, uint16_t src_port
 class TunnelStream : public InboundStream {
 public:
     virtual void finish_downlink() = 0;
+    void close_write() override { finish_downlink(); }
     virtual void abort() = 0;
 };
 

@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
+#undef NDEBUG
 #include <cassert>
 #include <csignal>
 #include <cstdio>

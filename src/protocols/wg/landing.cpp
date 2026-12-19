@@ -3,6 +3,7 @@
 
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
@@ -14,6 +15,9 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#ifdef __linux__
+#include <sys/uio.h>
+#endif
 #include <thread>
 #include <unistd.h>
 
@@ -35,6 +39,15 @@ void set_nosigpipe_fd(int fd) {
 #else
     (void)fd;
 #endif
+}
+
+void set_udp_socket_buffers_fd(int fd) {
+    for (int sz : {2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+        if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) break;
+    }
+    for (int sz : {2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+        if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) break;
+    }
 }
 
 std::optional<wg::stack::IpAddr> parse_local_ip_or_cidr(const std::string& text) {
@@ -272,9 +285,7 @@ private:
         if (fd < 0) return false;
         set_nosigpipe_fd(fd);
 
-        int buf_sz = 1024 * 1024;
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+        set_udp_socket_buffers_fd(fd);
 
         if (::connect(fd, reinterpret_cast<const sockaddr*>(&peer_ss), peer_len) != 0) {
             ::close(fd);
@@ -361,7 +372,25 @@ private:
     }
 
     void io_loop() {
-        uint8_t buffer[65'535];
+        std::vector<uint8_t> rx_plain_buf;
+        rx_plain_buf.reserve(std::max<size_t>(2048, static_cast<size_t>(config_.mtu) + 64));
+
+#ifdef __linux__
+        constexpr unsigned int kBatchSize = 32;
+        const size_t slot_size = std::max<size_t>(
+            4096, std::min<size_t>(65'536, static_cast<size_t>(config_.mtu) + 512));
+        std::vector<uint8_t> batch_buf(kBatchSize * slot_size);
+        std::array<iovec, kBatchSize> iovs{};
+        std::array<mmsghdr, kBatchSize> msgs{};
+        for (unsigned int i = 0; i < kBatchSize; ++i) {
+            iovs[i].iov_base = batch_buf.data() + i * slot_size;
+            iovs[i].iov_len = slot_size;
+            msgs[i].msg_hdr.msg_iov = &iovs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+#else
+        std::vector<uint8_t> buffer(65'536);
+#endif
         auto last_tick = std::chrono::steady_clock::now();
 
         while (!stopping_.load(std::memory_order_relaxed)) {
@@ -381,13 +410,32 @@ private:
             }
 
             if (rc > 0 && (pfds[0].revents & POLLIN)) {
+#ifdef __linux__
+                for (int round = 0; round < 4; ++round) {
+                    int got = ::recvmmsg(udp_fd_, msgs.data(), kBatchSize, MSG_DONTWAIT, nullptr);
+                    if (got <= 0) break;
+                    for (int i = 0; i < got; ++i) {
+                        const size_t idx = static_cast<size_t>(i);
+                        const size_t len = msgs[idx].msg_len;
+                        if (len > 0 && !(msgs[idx].msg_hdr.msg_flags & MSG_TRUNC)) {
+                            uint8_t* pkt = batch_buf.data() + idx * slot_size;
+                            clear_reserved_in(pkt, len);
+                            handle_incoming_packet(pkt, len, rx_plain_buf);
+                        }
+                        msgs[idx].msg_hdr.msg_flags = 0;
+                    }
+                    if (static_cast<unsigned int>(got) < kBatchSize) break;
+                }
+#else
                 for (int batch = 0; batch < 64; ++batch) {
-                    ssize_t n = ::recv(udp_fd_, buffer, sizeof(buffer), 0);
+                    ssize_t n = ::recvfrom(udp_fd_, buffer.data(), buffer.size(), 0,
+                                           nullptr, nullptr);
                     if (n <= 0) break;
                     size_t len = static_cast<size_t>(n);
-                    clear_reserved_in(buffer, len);
-                    handle_incoming_packet(buffer, len);
+                    clear_reserved_in(buffer.data(), len);
+                    handle_incoming_packet(buffer.data(), len, rx_plain_buf);
                 }
+#endif
             }
 
             auto now = std::chrono::steady_clock::now();
@@ -398,11 +446,13 @@ private:
         }
     }
 
-    void handle_incoming_packet(const uint8_t* data, size_t len) {
+    void handle_incoming_packet(const uint8_t* data, size_t len,
+                                std::vector<uint8_t>& rx_plain_buf) {
         if (len < 4) return;
         uint8_t type = data[0];
         if (type == 2 && len == wg::kResponseSize) {
-            std::optional<std::vector<uint8_t>> keepalive;
+            std::vector<uint8_t> keepalive;
+            bool has_keepalive = false;
             {
                 std::lock_guard<std::mutex> slock(session_mutex_);
                 if (!pending_handshake_.has_value()) return;
@@ -412,52 +462,55 @@ private:
                 ActiveSession active;
                 active.local_index = completed->local_index;
                 active.peer_index = completed->peer_index;
-                active.keys = completed->keys;
+                active.keys = std::move(completed->keys);
                 active.established_at = std::chrono::steady_clock::now();
 
                 // Immediately confirm session to responder with an empty Type 4 keepalive.
-                keepalive = wg::seal_transport_packet(active.peer_index, active.keys,
-                                                      nullptr, 0, config_.mtu);
+                has_keepalive = wg::seal_transport_packet_into(
+                    active.peer_index, active.keys, nullptr, 0, config_.mtu, keepalive);
                 session_ = std::move(active);
                 pending_handshake_.reset();
             }
-            if (keepalive.has_value() && udp_fd_ >= 0) {
-                apply_reserved_out(*keepalive);
-                (void)::send(udp_fd_, keepalive->data(), keepalive->size(), 0);
+            if (has_keepalive && udp_fd_ >= 0) {
+                apply_reserved_out(keepalive);
+                (void)::send(udp_fd_, keepalive.data(), keepalive.size(), 0);
             }
             handshake_cv_.notify_all();
         } else if (type == 4 && len >= wg::kMinTransportSize) {
-            std::vector<uint8_t> plaintext;
             {
                 std::lock_guard<std::mutex> slock(session_mutex_);
                 if (!session_.has_value()) return;
                 if (!wg::open_transport_packet(session_->local_index,
                                                session_->keys,
                                                session_->replay,
-                                               data, len, plaintext)) {
+                                               data, len, rx_plain_buf)) {
                     return;
                 }
             }
-            if (plaintext.empty()) return;  // keepalive
+            if (rx_plain_buf.empty()) return;  // keepalive
             wg::stack::IpAddr src_ip, dst_ip;
-            if (!wg::stack::trim_and_extract_ips(plaintext, src_ip, dst_ip)) return;
-            stack_->receive_ip_packet(0, plaintext.data(), plaintext.size());
+            if (!wg::stack::trim_and_extract_ips(rx_plain_buf, src_ip, dst_ip)) return;
+            stack_->receive_ip_packet(0, rx_plain_buf.data(), rx_plain_buf.size());
         }
     }
 
     void send_ip_packet(const std::vector<uint8_t>& ip_pkt) {
         if (stopping_.load(std::memory_order_relaxed) || udp_fd_ < 0) return;
-        std::optional<std::vector<uint8_t>> wire;
+        static thread_local std::vector<uint8_t> tx_wire_buf;
+        if (tx_wire_buf.capacity() < 2048) {
+            tx_wire_buf.reserve(2048);
+        }
+        bool ok = false;
         {
             std::lock_guard<std::mutex> slock(session_mutex_);
             if (!session_.has_value()) return;
-            wire = wg::seal_transport_packet(session_->peer_index, session_->keys,
-                                             ip_pkt.data(), ip_pkt.size(),
-                                             config_.mtu);
+            ok = wg::seal_transport_packet_into(session_->peer_index, session_->keys,
+                                                ip_pkt.data(), ip_pkt.size(),
+                                                config_.mtu, tx_wire_buf);
         }
-        if (wire.has_value() && udp_fd_ >= 0) {
-            apply_reserved_out(*wire);
-            (void)::send(udp_fd_, wire->data(), wire->size(), 0);
+        if (ok && udp_fd_ >= 0) {
+            apply_reserved_out(tx_wire_buf);
+            (void)::send(udp_fd_, tx_wire_buf.data(), tx_wire_buf.size(), 0);
         }
     }
 

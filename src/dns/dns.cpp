@@ -1,5 +1,6 @@
 #include "dns.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <netinet/in.h>
 #include <nlohmann/json.hpp>
 #include <poll.h>
+#include <string_view>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -17,6 +19,10 @@ namespace kerlico {
 using json = nlohmann::json;
 
 namespace {
+
+constexpr size_t kMaxDnsCacheEntries = 4096;
+constexpr size_t kMaxCachedAddressesPerEntry = 16;
+constexpr uint32_t kMaxFakePoolEntries = 16384;
 
 void set_nosigpipe(int fd) {
 #ifdef SO_NOSIGPIPE
@@ -33,6 +39,37 @@ int send_flags() {
 #else
     return 0;
 #endif
+}
+
+bool is_already_normalized_host(std::string_view s) noexcept {
+    if (s.empty() || s.back() == '.') return false;
+    for (unsigned char c : s) {
+        if (c >= 'A' && c <= 'Z') return false;
+    }
+    return true;
+}
+
+// O(1) prefix filter for FakeDNS ranges (198.18.0.0/15 and fc00::/18) so
+// ordinary domain names and public IPs reject in a few byte comparisons
+// without invoking inet_pton.
+bool might_be_fake_ip(std::string_view s) noexcept {
+    const size_t n = s.size();
+    if (n >= 10 && n <= 15 &&
+        s[0] == '1' && s[1] == '9' && s[2] == '8' && s[3] == '.' &&
+        s[4] == '1' && (s[5] == '8' || s[5] == '9') && s[6] == '.') {
+        return true;
+    }
+    if (n >= 6 && n <= 45 &&
+        (s[0] == 'f' || s[0] == 'F') &&
+        (s[1] == 'c' || s[1] == 'C' || s[1] == 'd' || s[1] == 'D') &&
+        s[4] == ':') {
+        return true;
+    }
+    return false;
+}
+
+inline char qtype_cache_tag(uint16_t qtype) noexcept {
+    return qtype == dns_wire::kTypeA ? '\x01' : '\x1c';
 }
 
 bool send_all_timeout(int fd, const uint8_t* data, size_t length, int timeout_ms) {
@@ -101,8 +138,9 @@ std::vector<DnsUpstream> load_system_nameservers() {
 namespace dns_wire {
 
 std::string normalize_host(const std::string& host) {
-    std::string out = host;
-    while (!out.empty() && out.back() == '.') out.pop_back();
+    std::string_view sv(host);
+    while (!sv.empty() && sv.back() == '.') sv.remove_suffix(1);
+    std::string out(sv.data(), sv.size());
     for (char& c : out) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
@@ -110,36 +148,92 @@ std::string normalize_host(const std::string& host) {
 }
 
 int ip_literal_family(const std::string& text) {
-    if (text.empty()) return 0;
-    in_addr v4{};
-    if (::inet_pton(AF_INET, text.c_str(), &v4) == 1) return 4;
-    in6_addr v6{};
-    if (::inet_pton(AF_INET6, text.c_str(), &v6) == 1) return 6;
+    const size_t n = text.size();
+    if (n < 2 || n > 45) return 0;
+    const unsigned char first = static_cast<unsigned char>(text[0]);
+    if (n >= 7 && n <= 15 && first >= '0' && first <= '9') {
+        const unsigned char last = static_cast<unsigned char>(text[n - 1]);
+        if (last >= '0' && last <= '9' && text.find('.') != std::string::npos) {
+            in_addr v4{};
+            if (::inet_pton(AF_INET, text.c_str(), &v4) == 1) return 4;
+        }
+    }
+    const size_t colon_scan = std::min<size_t>(n, 5);
+    bool has_early_colon = false;
+    for (size_t i = 0; i < colon_scan; ++i) {
+        if (text[i] == ':') {
+            has_early_colon = true;
+            break;
+        }
+    }
+    if (has_early_colon) {
+        in6_addr v6{};
+        if (::inet_pton(AF_INET6, text.c_str(), &v6) == 1) return 6;
+    }
     return 0;
 }
 
 namespace {
 
-bool encode_qname(const std::string& host, std::vector<uint8_t>& out) {
-    std::string norm = normalize_host(host);
-    if (norm.empty() || norm.size() > 253) return false;
-    for (unsigned char c : norm) {
+bool encode_qname(std::string_view host, std::vector<uint8_t>& out) {
+    while (!host.empty() && host.back() == '.') host.remove_suffix(1);
+    if (host.empty() || host.size() > 253) return false;
+    for (unsigned char c : host) {
         if (c <= 0x20 || c >= 0x7F) return false;
     }
     size_t start = 0;
-    while (start <= norm.size()) {
-        size_t dot = norm.find('.', start);
-        size_t end = (dot == std::string::npos) ? norm.size() : dot;
+    while (start <= host.size()) {
+        size_t dot = host.find('.', start);
+        size_t end = (dot == std::string_view::npos) ? host.size() : dot;
         size_t len = end - start;
         if (len == 0 || len > 63) return false;
         out.push_back(static_cast<uint8_t>(len));
-        out.insert(out.end(), norm.begin() + static_cast<std::ptrdiff_t>(start),
-                   norm.begin() + static_cast<std::ptrdiff_t>(end));
-        if (dot == std::string::npos) break;
+        for (size_t i = start; i < end; ++i) {
+            out.push_back(
+                static_cast<uint8_t>(std::tolower(static_cast<unsigned char>(host[i]))));
+        }
+        if (dot == std::string_view::npos) break;
         start = dot + 1;
     }
     out.push_back(0);
     return true;
+}
+
+bool skip_wire_name(const uint8_t* packet, size_t length, size_t& offset) {
+    if (offset >= length) return false;
+    size_t cur = offset;
+    bool jumped = false;
+    size_t jumps = 0;
+    size_t total = 0;
+    bool has_label = false;
+
+    for (;;) {
+        if (cur >= length) return false;
+        uint8_t b = packet[cur];
+        if (b == 0) {
+            if (!jumped) offset = cur + 1;
+            return true;
+        }
+        if ((b & 0xC0) == 0xC0) {
+            if (cur + 1 >= length) return false;
+            uint16_t ptr = static_cast<uint16_t>(((b & 0x3F) << 8) | packet[cur + 1]);
+            if (ptr >= cur) return false;
+            if (!jumped) {
+                offset = cur + 2;
+                jumped = true;
+            }
+            cur = ptr;
+            if (++jumps > 32) return false;
+            continue;
+        }
+        if ((b & 0xC0) != 0) return false;
+        size_t label_len = b;
+        if (cur + 1 + label_len > length) return false;
+        total += label_len + (has_label ? 1 : 0);
+        if (total > 253) return false;
+        has_label = true;
+        cur += 1 + label_len;
+    }
 }
 
 std::optional<std::string> decode_name(const uint8_t* packet, size_t length, size_t& offset) {
@@ -212,7 +306,7 @@ void push_be32(std::vector<uint8_t>& out, uint32_t v) {
 std::optional<std::vector<uint8_t>> build_query(uint16_t id, const std::string& qname,
                                                 uint16_t qtype, bool edns) {
     std::vector<uint8_t> pkt;
-    pkt.reserve(64);
+    pkt.reserve(32 + qname.size());
     push_be16(pkt, id);
     push_be16(pkt, 0x0100);  // RD = 1
     push_be16(pkt, 1);       // QDCOUNT = 1
@@ -250,18 +344,25 @@ std::optional<DnsParsedAnswer> parse_response(const uint8_t* packet, size_t leng
     uint16_t arcount = read_be16(packet + 10);
     if (qdcount == 0) return std::nullopt;
 
-    std::string want_name = normalize_host(expected_qname);
+    std::string norm_buf;
+    const bool already_norm = is_already_normalized_host(expected_qname);
+    if (!already_norm) norm_buf = normalize_host(expected_qname);
+    const std::string& want_name = already_norm ? expected_qname : norm_buf;
+
     size_t offset = 12;
     for (uint16_t i = 0; i < qdcount; ++i) {
-        auto qname = decode_name(packet, length, offset);
-        if (!qname.has_value() || offset + 4 > length) return std::nullopt;
-        uint16_t qtype = read_be16(packet + offset);
-        uint16_t qclass = read_be16(packet + offset + 2);
-        offset += 4;
         if (i == 0) {
+            auto qname = decode_name(packet, length, offset);
+            if (!qname.has_value() || offset + 4 > length) return std::nullopt;
+            uint16_t qtype = read_be16(packet + offset);
+            uint16_t qclass = read_be16(packet + offset + 2);
+            offset += 4;
             if (*qname != want_name || qtype != expected_qtype || qclass != kClassIn) {
                 return std::nullopt;
             }
+        } else {
+            if (!skip_wire_name(packet, length, offset) || offset + 4 > length) return std::nullopt;
+            offset += 4;
         }
     }
 
@@ -285,18 +386,24 @@ std::optional<DnsParsedAnswer> parse_response(const uint8_t* packet, size_t leng
 
     uint32_t total_rr = uint32_t(ancount) + uint32_t(nscount) + uint32_t(arcount);
     for (uint32_t i = 0; i < total_rr; ++i) {
-        auto owner = decode_name(packet, length, offset);
-        if (!owner.has_value() || offset + 10 > length) return std::nullopt;
-        uint16_t rtype = read_be16(packet + offset);
-        uint16_t rclass = read_be16(packet + offset + 2);
-        uint32_t ttl = read_be32(packet + offset + 4);
-        uint16_t rdlen = read_be16(packet + offset + 8);
-        offset += 10;
-        if (offset + rdlen > length) return std::nullopt;
         if (i < ancount) {
+            auto owner = decode_name(packet, length, offset);
+            if (!owner.has_value() || offset + 10 > length) return std::nullopt;
+            uint16_t rtype = read_be16(packet + offset);
+            uint16_t rclass = read_be16(packet + offset + 2);
+            uint32_t ttl = read_be32(packet + offset + 4);
+            uint16_t rdlen = read_be16(packet + offset + 8);
+            offset += 10;
+            if (offset + rdlen > length) return std::nullopt;
             answers.push_back(RawRecord{std::move(*owner), rtype, rclass, ttl, offset, rdlen});
+            offset += rdlen;
+        } else {
+            if (!skip_wire_name(packet, length, offset) || offset + 10 > length) return std::nullopt;
+            uint16_t rdlen = read_be16(packet + offset + 8);
+            offset += 10;
+            if (offset + rdlen > length) return std::nullopt;
+            offset += rdlen;
         }
-        offset += rdlen;
     }
 
     if (rcode != 0) {
@@ -630,37 +737,46 @@ std::vector<std::string> DnsConfig::lookup(const std::string& host) const {
 FakeDnsPool::FakeDnsPool() = default;
 
 std::string FakeDnsPool::allocate_v4(const std::string& domain) {
-    std::string norm = dns_wire::normalize_host(domain);
+    std::string norm_buf;
+    const bool already_norm = is_already_normalized_host(domain);
+    if (!already_norm) norm_buf = dns_wire::normalize_host(domain);
+    const std::string& norm = already_norm ? domain : norm_buf;
+
     std::lock_guard<std::mutex> lock(mutex_);
     if (auto it = domain_to_v4_.find(norm); it != domain_to_v4_.end()) {
         return it->second;
     }
-    // 198.18.0.0/15 spans 0xC6120000 .. 0xC613FFFF (131072 addresses).
+    // Bounded ring within 198.18.0.0/15: FIFO wraparound caps memory cleanly.
     constexpr uint32_t kBase = 0xC6120000u;
-    constexpr uint32_t kMaxOffset = 0x0001FFFEu;
     uint32_t offset = next_v4_++;
-    if (next_v4_ > kMaxOffset) next_v4_ = 1;
+    if (next_v4_ > kMaxFakePoolEntries) next_v4_ = 1;
     uint32_t raw = htonl(kBase + offset);
     char buf[INET_ADDRSTRLEN]{};
     ::inet_ntop(AF_INET, &raw, buf, sizeof(buf));
     std::string ip(buf);
     if (auto prev = ip_to_domain_.find(ip); prev != ip_to_domain_.end()) {
         domain_to_v4_.erase(prev->second);
+        prev->second = norm;
+    } else {
+        ip_to_domain_.emplace(ip, norm);
     }
     domain_to_v4_[norm] = ip;
-    ip_to_domain_[ip] = norm;
     return ip;
 }
 
 std::string FakeDnsPool::allocate_v6(const std::string& domain) {
-    std::string norm = dns_wire::normalize_host(domain);
+    std::string norm_buf;
+    const bool already_norm = is_already_normalized_host(domain);
+    if (!already_norm) norm_buf = dns_wire::normalize_host(domain);
+    const std::string& norm = already_norm ? domain : norm_buf;
+
     std::lock_guard<std::mutex> lock(mutex_);
     if (auto it = domain_to_v6_.find(norm); it != domain_to_v6_.end()) {
         return it->second;
     }
-    constexpr uint32_t kMaxOffset = 0x0003FFFEu;
+    // Bounded ring within fc00::/18: FIFO wraparound caps memory cleanly.
     uint32_t offset = next_v6_++;
-    if (next_v6_ > kMaxOffset) next_v6_ = 1;
+    if (next_v6_ > kMaxFakePoolEntries) next_v6_ = 1;
     in6_addr addr{};
     addr.s6_addr[0] = 0xFC;
     addr.s6_addr[1] = 0x00;
@@ -673,28 +789,41 @@ std::string FakeDnsPool::allocate_v6(const std::string& domain) {
     std::string ip(buf);
     if (auto prev = ip_to_domain_.find(ip); prev != ip_to_domain_.end()) {
         domain_to_v6_.erase(prev->second);
+        prev->second = norm;
+    } else {
+        ip_to_domain_.emplace(ip, norm);
     }
     domain_to_v6_[norm] = ip;
-    ip_to_domain_[ip] = norm;
     return ip;
 }
 
 std::optional<std::string> FakeDnsPool::restore(const std::string& ip_literal) const {
-    int fam = dns_wire::ip_literal_family(ip_literal);
-    if (fam == 0) return std::nullopt;
-    // Normalize textual representation via inet_pton + inet_ntop.
+    if (!might_be_fake_ip(ip_literal)) return std::nullopt;
+
     char buf[INET6_ADDRSTRLEN]{};
-    if (fam == 4) {
+    if (ip_literal[0] == '1') {
         in_addr a4{};
-        ::inet_pton(AF_INET, ip_literal.c_str(), &a4);
-        ::inet_ntop(AF_INET, &a4, buf, sizeof(buf));
+        if (::inet_pton(AF_INET, ip_literal.c_str(), &a4) != 1) return std::nullopt;
+        // Must lie inside 198.18.0.0/15 (0xC6120000 .. 0xC613FFFF).
+        if ((ntohl(a4.s_addr) & 0xFFFE0000u) != 0xC6120000u) return std::nullopt;
+        if (::inet_ntop(AF_INET, &a4, buf, sizeof(buf)) == nullptr) return std::nullopt;
     } else {
         in6_addr a6{};
-        ::inet_pton(AF_INET6, ip_literal.c_str(), &a6);
-        ::inet_ntop(AF_INET6, &a6, buf, sizeof(buf));
+        if (::inet_pton(AF_INET6, ip_literal.c_str(), &a6) != 1) return std::nullopt;
+        // Must lie inside fc00::/18.
+        if (a6.s6_addr[0] != 0xFC || a6.s6_addr[1] != 0x00 || (a6.s6_addr[2] & 0xC0) != 0x00) {
+            return std::nullopt;
+        }
+        if (::inet_ntop(AF_INET6, &a6, buf, sizeof(buf)) == nullptr) return std::nullopt;
     }
+
+    const bool already_canonical = (std::string_view(buf) == ip_literal);
+    std::string canonical_buf;
+    if (!already_canonical) canonical_buf.assign(buf);
+    const std::string& lookup_key = already_canonical ? ip_literal : canonical_buf;
+
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = ip_to_domain_.find(buf);
+    auto it = ip_to_domain_.find(lookup_key);
     if (it == ip_to_domain_.end()) return std::nullopt;
     return it->second;
 }
@@ -709,7 +838,7 @@ void DnsResolver::set_exchange_fn(DnsExchangeFn fn) {
 }
 
 std::optional<std::string> DnsResolver::restore_fake_ip(const std::string& host_or_ip) const {
-    if (!config_.fakedns) return std::nullopt;
+    if (!config_.fakedns || !might_be_fake_ip(host_or_ip)) return std::nullopt;
     return fake_pool_.restore(host_or_ip);
 }
 
@@ -737,8 +866,11 @@ std::optional<std::vector<uint8_t>> DnsResolver::exchange_once(
 
 std::optional<DnsParsedAnswer> DnsResolver::query_type(const std::string& norm_host,
                                                        uint16_t qtype) const {
-    const std::string cache_key =
-        norm_host + (qtype == dns_wire::kTypeA ? "#A" : "#AAAA");
+    std::string cache_key;
+    cache_key.reserve(norm_host.size() + 1);
+    cache_key.append(norm_host);
+    cache_key.push_back(qtype_cache_tag(qtype));
+
     auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lock(cache_mutex_);
@@ -753,13 +885,13 @@ std::optional<DnsParsedAnswer> DnsResolver::query_type(const std::string& norm_h
         }
     }
 
-    std::vector<DnsUpstream> upstreams = config_.servers;
-    if (upstreams.empty()) {
+    const std::vector<DnsUpstream>* upstreams = &config_.servers;
+    if (upstreams->empty()) {
         static const std::vector<DnsUpstream> kSystemServers = load_system_nameservers();
-        upstreams = kSystemServers;
+        upstreams = &kSystemServers;
     }
 
-    for (const auto& upstream : upstreams) {
+    for (const auto& upstream : *upstreams) {
         uint16_t id = next_id_.fetch_add(1, std::memory_order_relaxed);
         auto pkt = dns_wire::build_query(id, norm_host, qtype, /*edns=*/true);
         if (!pkt.has_value()) return std::nullopt;
@@ -787,10 +919,33 @@ std::optional<DnsParsedAnswer> DnsResolver::query_type(const std::string& norm_h
         }
         if (parsed->rcode == 0 || parsed->rcode == 3) {
             std::lock_guard<std::mutex> lock(cache_mutex_);
-            if (cache_.size() >= 4096) cache_.clear();
+            if (cache_.size() >= kMaxDnsCacheEntries) {
+                for (auto it = cache_.begin(); it != cache_.end();) {
+                    if (it->second.expires_at <= now) {
+                        it = cache_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (cache_.size() >= kMaxDnsCacheEntries) {
+                    size_t to_evict = kMaxDnsCacheEntries / 4;
+                    for (auto it = cache_.begin(); it != cache_.end() && to_evict > 0; --to_evict) {
+                        it = cache_.erase(it);
+                    }
+                }
+            }
             uint32_t ttl = parsed->addresses.empty() ? 10 : parsed->min_ttl;
-            cache_[cache_key] = CacheEntry{
-                parsed->addresses, now + std::chrono::seconds(ttl)};
+            CacheEntry entry;
+            if (parsed->addresses.size() <= kMaxCachedAddressesPerEntry) {
+                entry.addresses = parsed->addresses;
+            } else {
+                entry.addresses.assign(
+                    parsed->addresses.begin(),
+                    parsed->addresses.begin() +
+                        static_cast<std::ptrdiff_t>(kMaxCachedAddressesPerEntry));
+            }
+            entry.expires_at = now + std::chrono::seconds(ttl);
+            cache_[std::move(cache_key)] = std::move(entry);
             return parsed;
         }
     }
@@ -803,32 +958,42 @@ ResolvedAddresses DnsResolver::resolve(const std::string& host,
     ResolvedAddresses result;
     QueryStrategy strat = strategy_override.value_or(config_.strategy);
 
-    if (config_.fakedns) {
-        if (auto restored = fake_pool_.restore(host)) {
-            return resolve(*restored, strategy_override);
+    const std::string* target_host = &host;
+    std::optional<std::string> restored_host;
+    if (config_.fakedns && might_be_fake_ip(host)) {
+        restored_host = fake_pool_.restore(host);
+        if (restored_host.has_value()) {
+            target_host = &*restored_host;
         }
     }
 
-    int literal_fam = dns_wire::ip_literal_family(host);
+    int literal_fam = dns_wire::ip_literal_family(*target_host);
     if (literal_fam == 4) {
-        result.v4.push_back(host);
+        result.v4.push_back(*target_host);
         return result;
     }
     if (literal_fam == 6) {
-        result.v6.push_back(host);
+        result.v6.push_back(*target_host);
         return result;
     }
 
-    std::string norm = dns_wire::normalize_host(host);
+    std::string norm_buf;
+    const bool already_norm = is_already_normalized_host(*target_host);
+    if (!already_norm) {
+        norm_buf = dns_wire::normalize_host(*target_host);
+    }
+    const std::string& norm = already_norm ? *target_host : norm_buf;
     if (norm.empty()) return result;
 
-    if (auto it = config_.hosts.find(norm); it != config_.hosts.end()) {
-        for (const auto& ip : it->second) {
-            int fam = dns_wire::ip_literal_family(ip);
-            if (fam == 4 && strat != QueryStrategy::UseIPv6) result.v4.push_back(ip);
-            if (fam == 6 && strat != QueryStrategy::UseIPv4) result.v6.push_back(ip);
+    if (!config_.hosts.empty()) {
+        if (auto it = config_.hosts.find(norm); it != config_.hosts.end()) {
+            for (const auto& ip : it->second) {
+                int fam = dns_wire::ip_literal_family(ip);
+                if (fam == 4 && strat != QueryStrategy::UseIPv6) result.v4.push_back(ip);
+                if (fam == 6 && strat != QueryStrategy::UseIPv4) result.v6.push_back(ip);
+            }
+            return result;
         }
-        return result;
     }
 
     if (norm == "localhost") {
@@ -837,14 +1002,55 @@ ResolvedAddresses DnsResolver::resolve(const std::string& host,
         return result;
     }
 
+    const bool want_v4 = (strat != QueryStrategy::UseIPv6);
+    const bool want_v6 = (strat != QueryStrategy::UseIPv4);
+    bool hit_v4 = !want_v4;
+    bool hit_v6 = !want_v6;
     bool got_any_wire_response = false;
-    if (strat != QueryStrategy::UseIPv6) {
+
+    // Combined single-lock cache probe for A and/or AAAA using one reusable key buffer.
+    {
+        std::string cache_key;
+        cache_key.reserve(norm.size() + 1);
+        cache_key.append(norm);
+        cache_key.push_back('\x01');
+
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        if (want_v4) {
+            auto it = cache_.find(cache_key);
+            if (it != cache_.end()) {
+                if (it->second.expires_at > now) {
+                    result.v4 = it->second.addresses;
+                    hit_v4 = true;
+                    got_any_wire_response = true;
+                } else {
+                    cache_.erase(it);
+                }
+            }
+        }
+        if (want_v6) {
+            cache_key.back() = '\x1c';
+            auto it = cache_.find(cache_key);
+            if (it != cache_.end()) {
+                if (it->second.expires_at > now) {
+                    result.v6 = it->second.addresses;
+                    hit_v6 = true;
+                    got_any_wire_response = true;
+                } else {
+                    cache_.erase(it);
+                }
+            }
+        }
+    }
+
+    if (!hit_v4) {
         if (auto ans = query_type(norm, dns_wire::kTypeA)) {
             got_any_wire_response = true;
             result.v4 = std::move(ans->addresses);
         }
     }
-    if (strat != QueryStrategy::UseIPv4) {
+    if (!hit_v6) {
         if (auto ans = query_type(norm, dns_wire::kTypeAAAA)) {
             got_any_wire_response = true;
             result.v6 = std::move(ans->addresses);
@@ -862,14 +1068,14 @@ ResolvedAddresses DnsResolver::resolve(const std::string& host,
         if (::getaddrinfo(norm.c_str(), nullptr, &hints, &res) == 0 && res != nullptr) {
             for (addrinfo* item = res; item != nullptr; item = item->ai_next) {
                 char text[INET6_ADDRSTRLEN]{};
-                if (item->ai_family == AF_INET && strat != QueryStrategy::UseIPv6) {
+                if (item->ai_family == AF_INET && want_v4) {
                     ::inet_ntop(AF_INET,
                                 &reinterpret_cast<sockaddr_in*>(item->ai_addr)->sin_addr, text,
                                 sizeof(text));
                     if (std::find(result.v4.begin(), result.v4.end(), text) == result.v4.end()) {
                         result.v4.emplace_back(text);
                     }
-                } else if (item->ai_family == AF_INET6 && strat != QueryStrategy::UseIPv4) {
+                } else if (item->ai_family == AF_INET6 && want_v6) {
                     ::inet_ntop(AF_INET6,
                                 &reinterpret_cast<sockaddr_in6*>(item->ai_addr)->sin6_addr, text,
                                 sizeof(text));
@@ -1191,16 +1397,18 @@ void DnsListener::tcp_accept_loop() {
 }
 
 void DnsListener::handle_tcp_client(int client_fd) {
+    std::vector<uint8_t> qbuf;
+    std::vector<uint8_t> framed;
     for (;;) {
         uint8_t hdr[2];
         if (!recv_exact_timeout(client_fd, hdr, 2, 3000)) break;
         uint16_t qlen = static_cast<uint16_t>((uint16_t(hdr[0]) << 8) | uint16_t(hdr[1]));
         if (qlen == 0) break;
-        std::vector<uint8_t> qbuf(qlen);
+        qbuf.resize(qlen);
         if (!recv_exact_timeout(client_fd, qbuf.data(), qlen, 3000)) break;
         auto resp = answer_packet(qbuf.data(), qbuf.size(), 65535);
         if (!resp.has_value()) continue;
-        std::vector<uint8_t> framed(2 + resp->size());
+        framed.resize(2 + resp->size());
         framed[0] = static_cast<uint8_t>((resp->size() >> 8) & 0xFF);
         framed[1] = static_cast<uint8_t>(resp->size() & 0xFF);
         std::memcpy(framed.data() + 2, resp->data(), resp->size());

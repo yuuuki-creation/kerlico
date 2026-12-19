@@ -140,9 +140,17 @@ public:
 
     // Encrypts `plaintext` into a `P_DATA_V2` packet:
     //   [op|key_id(1), peer_id(3 BE), pkt_id(4 BE), tag(16), ciphertext(N)]
+    bool seal_into(const uint8_t* plaintext, size_t len, std::vector<uint8_t>& out_frame);
     std::optional<std::vector<uint8_t>> seal(const uint8_t* plaintext, size_t len);
 
-    // Verifies anti-replay window + AEAD tag and decrypts a `P_DATA_V2` packet.
+    // Encrypts `plaintext` directly into a length-prefixed OpenVPN TCP frame:
+    //   [BE16(frame_len), op|key_id(1), peer_id(3 BE), pkt_id(4 BE), tag(16), ciphertext(N)]
+    // into `out_wire` with zero per-packet heap allocations when `out_wire` is reused.
+    bool seal_tcp_frame(const uint8_t* plaintext, size_t len, std::vector<uint8_t>& out_wire);
+
+    // Verifies anti-replay window + AEAD tag and decrypts a `P_DATA_V2` packet into `out_plain`
+    // with zero per-packet heap allocations when `out_plain` is reused.
+    bool open(const uint8_t* frame, size_t frame_len, std::vector<uint8_t>& out_plain);
     std::optional<std::vector<uint8_t>> open(const uint8_t* frame, size_t frame_len);
 
 private:

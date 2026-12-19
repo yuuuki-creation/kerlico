@@ -3,6 +3,7 @@
 
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <condition_variable>
@@ -13,6 +14,9 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#ifdef __linux__
+#include <sys/uio.h>
+#endif
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -35,6 +39,15 @@ void set_nosigpipe(int fd) {
 #else
     (void)fd;
 #endif
+}
+
+void set_udp_socket_buffers(int fd) {
+    for (int sz : {2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+        if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) break;
+    }
+    for (int sz : {2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+        if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) break;
+    }
 }
 
 }  // namespace
@@ -237,9 +250,7 @@ struct WgInbound::Impl {
             }
         }
 
-        int buf_sz = 1024 * 1024;
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+        set_udp_socket_buffers(fd);
 
         if (::bind(fd, reinterpret_cast<const sockaddr*>(&bind_ss), bind_len) != 0) {
             ::close(fd);
@@ -352,7 +363,28 @@ struct WgInbound::Impl {
     }
 
     void serve_loop() {
-        uint8_t buffer[65'535];
+        std::vector<uint8_t> rx_plain_buf;
+        rx_plain_buf.reserve(std::max<size_t>(2048, static_cast<size_t>(mtu_) + 64));
+
+#ifdef __linux__
+        constexpr unsigned int kBatchSize = 32;
+        const size_t slot_size = std::max<size_t>(
+            4096, std::min<size_t>(65'536, static_cast<size_t>(mtu_) + 512));
+        std::vector<uint8_t> batch_buf(kBatchSize * slot_size);
+        std::array<iovec, kBatchSize> iovs{};
+        std::array<mmsghdr, kBatchSize> msgs{};
+        std::array<sockaddr_storage, kBatchSize> addrs{};
+        for (unsigned int i = 0; i < kBatchSize; ++i) {
+            iovs[i].iov_base = batch_buf.data() + i * slot_size;
+            iovs[i].iov_len = slot_size;
+            msgs[i].msg_hdr.msg_name = &addrs[i];
+            msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+            msgs[i].msg_hdr.msg_iov = &iovs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+#else
+        std::vector<uint8_t> buffer(65'536);
+#endif
         auto last_tick = std::chrono::steady_clock::now();
 
         while (!stopping_.load(std::memory_order_relaxed)) {
@@ -372,14 +404,34 @@ struct WgInbound::Impl {
             }
 
             if (rc > 0 && (pfds[0].revents & POLLIN)) {
+#ifdef __linux__
+                for (int round = 0; round < 4; ++round) {
+                    int got = ::recvmmsg(udp_fd_, msgs.data(), kBatchSize, MSG_DONTWAIT, nullptr);
+                    if (got <= 0) break;
+                    for (int i = 0; i < got; ++i) {
+                        const size_t idx = static_cast<size_t>(i);
+                        const size_t dlen = msgs[idx].msg_len;
+                        const socklen_t flen = msgs[idx].msg_hdr.msg_namelen;
+                        if (dlen > 0 && !(msgs[idx].msg_hdr.msg_flags & MSG_TRUNC)) {
+                            handle_udp_datagram(batch_buf.data() + idx * slot_size,
+                                                dlen, addrs[idx], flen, rx_plain_buf);
+                        }
+                        msgs[idx].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+                        msgs[idx].msg_hdr.msg_flags = 0;
+                    }
+                    if (static_cast<unsigned int>(got) < kBatchSize) break;
+                }
+#else
                 for (int batch = 0; batch < 64; ++batch) {
                     sockaddr_storage from{};
                     socklen_t from_len = sizeof(from);
-                    ssize_t n = ::recvfrom(udp_fd_, buffer, sizeof(buffer), 0,
+                    ssize_t n = ::recvfrom(udp_fd_, buffer.data(), buffer.size(), 0,
                                            reinterpret_cast<sockaddr*>(&from), &from_len);
                     if (n <= 0) break;
-                    handle_udp_datagram(buffer, static_cast<size_t>(n), from, from_len);
+                    handle_udp_datagram(buffer.data(), static_cast<size_t>(n),
+                                        from, from_len, rx_plain_buf);
                 }
+#endif
             }
 
             auto now = std::chrono::steady_clock::now();
@@ -391,13 +443,14 @@ struct WgInbound::Impl {
     }
 
     void handle_udp_datagram(const uint8_t* data, size_t len,
-                             const sockaddr_storage& from, socklen_t from_len) {
+                             const sockaddr_storage& from, socklen_t from_len,
+                             std::vector<uint8_t>& rx_plain_buf) {
         if (len < 4) return;
         uint8_t msg_type = data[0];
         if (msg_type == 1 && len == wg::kInitiationSize) {
             handle_handshake_initiation(data, len, from, from_len);
         } else if (msg_type == 4 && len >= wg::kMinTransportSize) {
-            handle_transport_data(data, len, from, from_len);
+            handle_transport_data(data, len, from, from_len, rx_plain_buf);
         }
     }
 
@@ -429,7 +482,7 @@ struct WgInbound::Impl {
             auto new_sess = std::make_shared<PeerSession>();
             new_sess->local_index = accepted->session.local_index;
             new_sess->peer_index = accepted->session.peer_index;
-            new_sess->keys = accepted->session.keys;
+            new_sess->keys = std::move(accepted->session.keys);
 
             // Retire any stale pending session before installing the new one.
             if (peer->pending_session) {
@@ -450,75 +503,75 @@ struct WgInbound::Impl {
     }
 
     void handle_transport_data(const uint8_t* data, size_t len,
-                               const sockaddr_storage& from, socklen_t from_len) {
+                               const sockaddr_storage& from, socklen_t from_len,
+                               std::vector<uint8_t>& rx_plain_buf) {
         uint32_t receiver_idx = uint32_t(data[4]) | (uint32_t(data[5]) << 8) |
                                 (uint32_t(data[6]) << 16) | (uint32_t(data[7]) << 24);
 
-        std::vector<uint8_t> plaintext;
         uint64_t peer_id = 0;
-        bool enforce_allowed = false;
-        std::vector<wg::stack::IpCidr> allowed_cidrs;
-
         {
             std::lock_guard<std::mutex> lock(peers_mutex_);
             auto it = sessions_by_index_.find(receiver_idx);
             if (it == sessions_by_index_.end()) return;
-            auto peer = it->second.first;
-            auto sess = it->second.second;
+            PeerEntry* peer = it->second.first.get();
+            PeerSession* sess = it->second.second.get();
             if (peer->revoked.load(std::memory_order_acquire)) return;
 
             if (!wg::open_transport_packet(receiver_idx, sess->keys, sess->replay,
-                                           data, len, plaintext)) {
+                                           data, len, rx_plain_buf)) {
                 return;
             }
 
             // Authenticated transport packet: confirm pending session & update roaming endpoint.
-            if (peer->pending_session == sess) {
+            if (peer->pending_session.get() == sess) {
+                auto confirmed = peer->pending_session;
                 if (peer->previous_session && peer->previous_session != peer->active_session) {
                     sessions_by_index_.erase(peer->previous_session->local_index);
                 }
-                if (peer->active_session && peer->active_session != sess) {
-                    peer->previous_session = peer->active_session;
+                if (peer->active_session && peer->active_session != confirmed) {
+                    peer->previous_session = std::move(peer->active_session);
                 }
-                peer->active_session = sess;
+                peer->active_session = std::move(confirmed);
                 peer->pending_session.reset();
             }
             peer->endpoint = from;
             peer->endpoint_len = from_len;
             peer->has_endpoint = true;
 
-            peer_id = peer->peer_id;
-            enforce_allowed = peer->enforce_allowed_ips;
-            if (enforce_allowed) allowed_cidrs = peer->allowed_cidrs;
-        }
-
-        if (plaintext.empty()) {
-            // WireGuard Keepalive (0-byte encapsulated payload).
-            return;
-        }
-
-        wg::stack::IpAddr src_ip, dst_ip;
-        if (!wg::stack::trim_and_extract_ips(plaintext, src_ip, dst_ip)) {
-            return;
-        }
-        if (enforce_allowed) {
-            bool matched = false;
-            for (const auto& cidr : allowed_cidrs) {
-                if (cidr.contains(src_ip)) {
-                    matched = true;
-                    break;
-                }
+            if (rx_plain_buf.empty()) {
+                // WireGuard Keepalive (0-byte encapsulated payload).
+                return;
             }
-            if (!matched) return;
+
+            wg::stack::IpAddr src_ip, dst_ip;
+            if (!wg::stack::trim_and_extract_ips(rx_plain_buf, src_ip, dst_ip)) {
+                return;
+            }
+            if (peer->enforce_allowed_ips) {
+                bool matched = false;
+                for (const auto& cidr : peer->allowed_cidrs) {
+                    if (cidr.contains(src_ip)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return;
+            }
+            peer_id = peer->peer_id;
         }
 
-        stack_->receive_ip_packet(peer_id, plaintext.data(), plaintext.size());
+        stack_->receive_ip_packet(peer_id, rx_plain_buf.data(), rx_plain_buf.size());
     }
 
     void send_tunnel_ip_packet(uint64_t peer_id, const std::vector<uint8_t>& ip_pkt) {
         if (stopping_.load(std::memory_order_relaxed) || udp_fd_ < 0) return;
 
-        std::optional<std::vector<uint8_t>> wire;
+        static thread_local std::vector<uint8_t> tx_wire_buf;
+        if (tx_wire_buf.capacity() < 2048) {
+            tx_wire_buf.reserve(2048);
+        }
+
+        bool ok = false;
         sockaddr_storage dst_ep{};
         socklen_t dst_len = 0;
         {
@@ -530,16 +583,18 @@ struct WgInbound::Impl {
                 !peer->has_endpoint || !peer->active_session) {
                 return;
             }
-            wire = wg::seal_transport_packet(peer->active_session->peer_index,
-                                             peer->active_session->keys,
-                                             ip_pkt.data(), ip_pkt.size(),
-                                             mtu_);
-            dst_ep = peer->endpoint;
-            dst_len = peer->endpoint_len;
+            ok = wg::seal_transport_packet_into(peer->active_session->peer_index,
+                                                peer->active_session->keys,
+                                                ip_pkt.data(), ip_pkt.size(),
+                                                mtu_, tx_wire_buf);
+            if (ok) {
+                dst_ep = peer->endpoint;
+                dst_len = peer->endpoint_len;
+            }
         }
 
-        if (wire.has_value() && udp_fd_ >= 0) {
-            (void)::sendto(udp_fd_, wire->data(), wire->size(), 0,
+        if (ok && udp_fd_ >= 0) {
+            (void)::sendto(udp_fd_, tx_wire_buf.data(), tx_wire_buf.size(), 0,
                            reinterpret_cast<const sockaddr*>(&dst_ep), dst_len);
         }
     }

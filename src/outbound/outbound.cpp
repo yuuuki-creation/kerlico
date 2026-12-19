@@ -1,14 +1,31 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "outbound.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <optional>
 #include <regex>
+#include <shared_mutex>
+#include <string_view>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <poll.h>
+#ifndef F_SETPIPE_SZ
+#define F_SETPIPE_SZ 1031
+#endif
+#endif
 
 namespace kerlico {
 
@@ -48,77 +65,255 @@ int send_flags() {
 #endif
 }
 
+// Reusable 64 KiB user-space relay buffer: avoids 64 KiB per-thread stack frames
+// (and touches zero memory on Linux zero-copy splice() flows).
+constexpr size_t kRelayBufferSize = 64 * 1024;
+thread_local std::unique_ptr<uint8_t[]> g_tls_relay_slab;
+thread_local bool g_tls_relay_busy = false;
+
+struct RelayBuffer {
+    uint8_t* data{nullptr};
+    std::unique_ptr<uint8_t[]> fallback;
+    bool borrowed_tls{false};
+
+    RelayBuffer() {
+        if (!g_tls_relay_busy) {
+            if (!g_tls_relay_slab) {
+                g_tls_relay_slab.reset(new uint8_t[kRelayBufferSize]);
+            }
+            g_tls_relay_busy = true;
+            borrowed_tls = true;
+            data = g_tls_relay_slab.get();
+        } else {
+            fallback.reset(new uint8_t[kRelayBufferSize]);
+            data = fallback.get();
+        }
+    }
+
+    ~RelayBuffer() {
+        if (borrowed_tls) {
+            g_tls_relay_busy = false;
+        }
+    }
+
+    RelayBuffer(const RelayBuffer&) = delete;
+    RelayBuffer& operator=(const RelayBuffer&) = delete;
+};
+
+#ifdef __linux__
+enum class SpliceResult {
+    Eof,
+    Unsupported,
+    Error,
+};
+
+bool write_fd_all_blocking(int dst_fd, const uint8_t* buf, size_t len, size_t& written_out) {
+    written_out = 0;
+    while (written_out < len) {
+        ssize_t w = ::send(dst_fd, buf + written_out, len - written_out, send_flags());
+        if (w < 0 && errno == ENOTSOCK) {
+            w = ::write(dst_fd, buf + written_out, len - written_out);
+        }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                pollfd pfd{dst_fd, POLLOUT, 0};
+                int pr = ::poll(&pfd, 1, -1);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if ((pfd.revents & POLLNVAL) != 0) return false;
+                continue;
+            }
+            return false;
+        }
+        if (w == 0) return false;
+        written_out += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+SpliceResult splice_stream_loop(
+    int src_fd, int dst_fd,
+    const std::shared_ptr<std::atomic<uint64_t>> (&dir_counters)[3],
+    const std::shared_ptr<std::atomic<uint64_t>>& endpoint_counter,
+    const std::atomic<bool>* stop_flag) {
+    int p[2] = {-1, -1};
+    if (::pipe2(p, O_CLOEXEC) != 0) {
+        return SpliceResult::Unsupported;
+    }
+    (void)::fcntl(p[0], F_SETPIPE_SZ, 262144);
+
+    struct PipeGuard {
+        int fds[2];
+        ~PipeGuard() {
+            if (fds[0] >= 0) ::close(fds[0]);
+            if (fds[1] >= 0) ::close(fds[1]);
+        }
+    } guard{{p[0], p[1]}};
+
+    auto add_traffic = [&](size_t bytes) {
+        if (bytes == 0) return;
+        dir_counters[0]->fetch_add(bytes, std::memory_order_relaxed);
+        dir_counters[1]->fetch_add(bytes, std::memory_order_relaxed);
+        dir_counters[2]->fetch_add(bytes, std::memory_order_relaxed);
+        if (endpoint_counter) {
+            endpoint_counter->fetch_add(bytes, std::memory_order_relaxed);
+        }
+    };
+
+    constexpr size_t kSpliceChunk = 65536;
+    bool any_read_spliced = false;
+    bool any_write_spliced = false;
+
+    while (!stop_flag || !stop_flag->load(std::memory_order_relaxed)) {
+        ssize_t r = ::splice(src_fd, nullptr, p[1], nullptr, kSpliceChunk,
+                             SPLICE_F_MOVE | SPLICE_F_MORE);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                pollfd pfd{src_fd, POLLIN, 0};
+                int pr = ::poll(&pfd, 1, stop_flag ? 200 : -1);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    return SpliceResult::Error;
+                }
+                if (pr == 0) continue;
+                if ((pfd.revents & POLLNVAL) != 0) return SpliceResult::Error;
+                continue;
+            }
+            if (!any_read_spliced && (errno == EINVAL || errno == ENOSYS)) {
+                return SpliceResult::Unsupported;
+            }
+            return SpliceResult::Error;
+        }
+        if (r == 0) {
+            return SpliceResult::Eof;
+        }
+        any_read_spliced = true;
+
+        size_t remaining = static_cast<size_t>(r);
+        size_t sent = 0;
+        bool write_err = false;
+        while (remaining > 0) {
+            ssize_t w = ::splice(p[0], nullptr, dst_fd, nullptr, remaining, SPLICE_F_MOVE);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    pollfd pfd{dst_fd, POLLOUT, 0};
+                    int pr = ::poll(&pfd, 1, -1);
+                    if (pr < 0) {
+                        if (errno == EINTR) continue;
+                        write_err = true;
+                        break;
+                    }
+                    if ((pfd.revents & POLLNVAL) != 0) {
+                        write_err = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (!any_write_spliced && (errno == EINVAL || errno == ENOSYS)) {
+                    // Drain bytes already pulled into p[0] via user-space fallback
+                    // so no data is lost before switching back to portable relay.
+                    RelayBuffer fallback_buf;
+                    while (remaining > 0) {
+                        ssize_t pr = ::read(
+                            p[0], fallback_buf.data,
+                            std::min(remaining, kRelayBufferSize));
+                        if (pr < 0) {
+                            if (errno == EINTR) continue;
+                            write_err = true;
+                            break;
+                        }
+                        if (pr == 0) {
+                            write_err = true;
+                            break;
+                        }
+                        size_t fw = 0;
+                        bool ok = write_fd_all_blocking(dst_fd, fallback_buf.data,
+                                                        static_cast<size_t>(pr), fw);
+                        sent += fw;
+                        remaining -= static_cast<size_t>(pr);
+                        if (!ok) {
+                            write_err = true;
+                            break;
+                        }
+                    }
+                    add_traffic(sent);
+                    return write_err ? SpliceResult::Error : SpliceResult::Unsupported;
+                }
+                write_err = true;
+                break;
+            }
+            if (w == 0) {
+                write_err = true;
+                break;
+            }
+            any_write_spliced = true;
+            sent += static_cast<size_t>(w);
+            remaining -= static_cast<size_t>(w);
+        }
+
+        add_traffic(sent);
+        if (write_err) {
+            return SpliceResult::Error;
+        }
+    }
+    return SpliceResult::Eof;
+}
+#endif
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+    size_t operator()(const char* s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+
+struct TransparentStringEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+        return a == b;
+    }
+};
+
 std::string to_lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
 
-bool is_private_ip(const std::string& ip) {
-    in_addr v4{};
-    if (::inet_pton(AF_INET, ip.c_str(), &v4) == 1) {
-        uint32_t h = ntohl(v4.s_addr);
-        if ((h & 0xFF000000u) == 0x0A000000u) return true;  // 10.0.0.0/8
-        if ((h & 0xFFF00000u) == 0xAC100000u) return true;  // 172.16.0.0/12
-        if ((h & 0xFFFF0000u) == 0xC0A80000u) return true;  // 192.168.0.0/16
-        if ((h & 0xFF000000u) == 0x7F000000u) return true;  // 127.0.0.0/8
-        if ((h & 0xFFFF0000u) == 0xA9FE0000u) return true;  // 169.254.0.0/16
-        return false;
-    }
-    in6_addr v6{};
-    if (::inet_pton(AF_INET6, ip.c_str(), &v6) == 1) {
-        // ::1
-        bool all_zero_prefix = true;
-        for (int i = 0; i < 15; ++i) all_zero_prefix &= (v6.s6_addr[i] == 0);
-        if (all_zero_prefix && v6.s6_addr[15] == 1) return true;
-        // fc00::/7 (ULA) or fe80::/10 (link-local)
-        if ((v6.s6_addr[0] & 0xFE) == 0xFC) return true;
-        if (v6.s6_addr[0] == 0xFE && (v6.s6_addr[1] & 0xC0) == 0x80) return true;
-        return false;
-    }
+bool starts_with(std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool is_private_v4(uint32_t h) {
+    if ((h & 0xFF000000u) == 0x0A000000u) return true;  // 10.0.0.0/8
+    if ((h & 0xFFF00000u) == 0xAC100000u) return true;  // 172.16.0.0/12
+    if ((h & 0xFFFF0000u) == 0xC0A80000u) return true;  // 192.168.0.0/16
+    if ((h & 0xFF000000u) == 0x7F000000u) return true;  // 127.0.0.0/8
+    if ((h & 0xFFFF0000u) == 0xA9FE0000u) return true;  // 169.254.0.0/16
     return false;
 }
 
-bool match_cidr(const std::string& ip, const std::string& cidr) {
-    auto slash = cidr.find('/');
-    if (slash == std::string::npos) {
-        return ip == cidr;
-    }
-    std::string net = cidr.substr(0, slash);
-    int prefix = -1;
-    try {
-        prefix = std::stoi(cidr.substr(slash + 1));
-    } catch (...) {
-        return false;
-    }
-    in_addr ip4{}, net4{};
-    if (::inet_pton(AF_INET, ip.c_str(), &ip4) == 1 &&
-        ::inet_pton(AF_INET, net.c_str(), &net4) == 1) {
-        if (prefix < 0 || prefix > 32) return false;
-        if (prefix == 0) return true;
-        uint32_t mask = (~uint32_t(0)) << (32 - prefix);
-        return (ntohl(ip4.s_addr) & mask) == (ntohl(net4.s_addr) & mask);
-    }
-    in6_addr ip6{}, net6{};
-    if (::inet_pton(AF_INET6, ip.c_str(), &ip6) == 1 &&
-        ::inet_pton(AF_INET6, net.c_str(), &net6) == 1) {
-        if (prefix < 0 || prefix > 128) return false;
-        int full_bytes = prefix / 8;
-        int rem_bits = prefix % 8;
-        if (full_bytes > 0 && std::memcmp(ip6.s6_addr, net6.s6_addr, full_bytes) != 0) {
-            return false;
-        }
-        if (rem_bits > 0) {
-            uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - rem_bits));
-            if ((ip6.s6_addr[full_bytes] & mask) != (net6.s6_addr[full_bytes] & mask)) {
-                return false;
-            }
-        }
-        return true;
-    }
+bool is_private_v6(const in6_addr& v6) {
+    bool all_zero_prefix = true;
+    for (int i = 0; i < 15; ++i) all_zero_prefix &= (v6.s6_addr[i] == 0);
+    if (all_zero_prefix && v6.s6_addr[15] == 1) return true;
+    // fc00::/7 (ULA) or fe80::/10 (link-local)
+    if ((v6.s6_addr[0] & 0xFE) == 0xFC) return true;
+    if (v6.s6_addr[0] == 0xFE && (v6.s6_addr[1] & 0xC0) == 0x80) return true;
     return false;
 }
 
-bool domain_suffix_hit(const std::string& lower_host, const std::string& lower_domain) {
+bool domain_suffix_hit_sv(std::string_view lower_host, std::string_view lower_domain) {
     if (lower_domain.empty()) return false;
     if (lower_host == lower_domain) return true;
     if (lower_host.size() > lower_domain.size() &&
@@ -235,9 +430,10 @@ public:
             size_t n = std::min(capacity, head_.size() - head_pos_);
             std::memcpy(buffer, head_.data() + head_pos_, n);
             head_pos_ += n;
-            if (head_pos_ == head_.size()) {
+            if (head_pos_ >= head_.size()) {
                 head_.clear();
                 head_.shrink_to_fit();
+                head_pos_ = 0;
             }
             return n;
         }
@@ -250,6 +446,14 @@ public:
 
     void close_write() override { inner_->close_write(); }
 
+    int splice_read_fd() const override {
+        return (head_pos_ >= head_.size()) ? inner_->splice_read_fd() : -1;
+    }
+
+    int splice_write_fd() const override {
+        return inner_->splice_write_fd();
+    }
+
     void report_connect(bool ok) override { inner_->report_connect(ok); }
 
 private:
@@ -258,14 +462,733 @@ private:
     size_t head_pos_{0};
 };
 
+// ================================================== Fast Stats Table ========
+
+constexpr std::string_view kStatsMetaKey("\0__kerlico_stats_meta__", 23);
+
+struct StatsFastTable {
+    uint64_t id{0};
+    std::atomic<uint64_t> dummy_zero{0};
+    mutable std::shared_mutex rw;
+    std::unordered_map<std::string, std::shared_ptr<std::atomic<uint64_t>>,
+                       TransparentStringHash, TransparentStringEq>
+        by_name;
+};
+
+std::atomic<uint64_t> g_next_stats_table_id{1};
+std::shared_mutex g_stats_reg_mu;
+std::unordered_map<const Stats*, std::weak_ptr<StatsFastTable>> g_stats_reg;
+
+struct TlsStatsInstanceSlot {
+    const Stats* ptr{nullptr};
+    std::weak_ptr<StatsFastTable> wp;
+};
+
+struct TlsStatsBindSlot {
+    uint64_t table_id{0};
+    std::weak_ptr<StatsFastTable> wp;
+    std::string user;
+    std::string node;
+    std::string exit_name;
+    TrafficCounters counters;
+};
+
+thread_local std::array<TlsStatsInstanceSlot, 4> g_tls_stats_instances;
+thread_local size_t g_tls_stats_inst_rr = 0;
+
+thread_local std::array<TlsStatsBindSlot, 8> g_tls_stats_binds;
+thread_local size_t g_tls_stats_bind_rr = 0;
+thread_local size_t g_tls_stats_bind_last = 0;
+
+std::shared_ptr<StatsFastTable> lookup_fast_stats_cached(const Stats* self) {
+    for (const auto& slot : g_tls_stats_instances) {
+        if (slot.ptr == self) {
+            if (auto sp = slot.wp.lock()) return sp;
+        }
+    }
+    std::shared_lock<std::shared_mutex> rlock(g_stats_reg_mu);
+    auto it = g_stats_reg.find(self);
+    if (it != g_stats_reg.end()) {
+        if (auto sp = it->second.lock()) {
+            auto& slot = g_tls_stats_instances[g_tls_stats_inst_rr++ & 3];
+            slot.ptr = self;
+            slot.wp = sp;
+            return sp;
+        }
+    }
+    return nullptr;
+}
+
+void remember_fast_stats_tls(const Stats* self, const std::shared_ptr<StatsFastTable>& sp) {
+    for (auto& slot : g_tls_stats_instances) {
+        if (slot.ptr == self) {
+            slot.wp = sp;
+            return;
+        }
+    }
+    auto& slot = g_tls_stats_instances[g_tls_stats_inst_rr++ & 3];
+    slot.ptr = self;
+    slot.wp = sp;
+}
+
+// Formats "<prefix><mid><suffix>" into a stack buffer when <= 384 bytes,
+// avoiding any heap allocation on steady-state counter lookups.
+struct StackCounterKey {
+    char buf[384];
+    std::string heap_fallback;
+    std::string_view view;
+
+    StackCounterKey(std::string_view prefix, std::string_view mid, std::string_view suffix) {
+        size_t total = prefix.size() + mid.size() + suffix.size();
+        if (total <= sizeof(buf)) {
+            std::memcpy(buf, prefix.data(), prefix.size());
+            std::memcpy(buf + prefix.size(), mid.data(), mid.size());
+            std::memcpy(buf + prefix.size() + mid.size(), suffix.data(), suffix.size());
+            view = std::string_view(buf, total);
+        } else {
+            heap_fallback.reserve(total);
+            heap_fallback.append(prefix);
+            heap_fallback.append(mid);
+            heap_fallback.append(suffix);
+            view = heap_fallback;
+        }
+    }
+};
+
+// =========================================== Pre-Compiled Rule Engine =======
+
+constexpr std::string_view kInternalRouteKey("\0__kerlico_compiled_routes__", 28);
+
+enum class MatcherKind : uint8_t {
+    Full,
+    Domain,
+    Keyword,
+    Regexp,
+    GeositePrivate,
+    GeositeCn,
+    GeositeGeneric,
+    IpPrivate,
+    IpCidrV4,
+    IpCidrV6,
+    IpExact,
+    IpNever,
+};
+
+struct CompiledMatcher {
+    MatcherKind kind{MatcherKind::Domain};
+    bool negate{false};
+    uint8_t v6_full_bytes{0};
+    uint8_t v6_rem_mask{0};
+    uint32_t v4_net{0};
+    uint32_t v4_mask{0};
+    in6_addr v6_net{};
+    std::string pattern;
+    std::shared_ptr<const std::regex> regex;
+};
+
+struct CompiledRule {
+    std::vector<CompiledMatcher> matchers;
+    OutboundChoice choice{OutboundChoice::Default};
+    std::optional<std::string> landing_name;
+};
+
+struct CompiledNodeRoute {
+    std::shared_ptr<const std::vector<CompiledRule>> rules;
+    OutboundChoice default_choice{OutboundChoice::Default};
+    std::optional<std::string> landing_policy;
+    bool sniff{false};
+    std::shared_ptr<DnsResolver> dns;
+};
+
+struct AdhocCompiledEntry {
+    std::vector<Rule> raw_rules;
+    std::shared_ptr<const std::vector<CompiledRule>> compiled;
+};
+
+struct OutboundCompiledTable {
+    uint64_t id{0};
+    mutable std::shared_mutex rw;
+    std::shared_ptr<DnsResolver> default_dns;
+    std::unordered_map<std::string, std::shared_ptr<const CompiledNodeRoute>,
+                       TransparentStringHash, TransparentStringEq>
+        nodes;
+    std::unordered_multimap<uint64_t, std::shared_ptr<const AdhocCompiledEntry>> adhoc_cache;
+};
+
+std::atomic<uint64_t> g_next_outbound_table_id{1};
+std::shared_mutex g_outbound_reg_mu;
+std::unordered_map<const Outbound*, std::weak_ptr<OutboundCompiledTable>> g_outbound_reg;
+
+struct TlsOutboundSlot {
+    const Outbound* ptr{nullptr};
+    std::weak_ptr<OutboundCompiledTable> wp;
+};
+thread_local std::array<TlsOutboundSlot, 4> g_tls_outbound_slots;
+thread_local size_t g_tls_outbound_rr = 0;
+
+std::shared_ptr<OutboundCompiledTable> lookup_outbound_table(const Outbound* self) {
+    for (const auto& slot : g_tls_outbound_slots) {
+        if (slot.ptr == self) {
+            if (auto sp = slot.wp.lock()) return sp;
+        }
+    }
+    std::shared_lock<std::shared_mutex> rlock(g_outbound_reg_mu);
+    auto it = g_outbound_reg.find(self);
+    if (it != g_outbound_reg.end()) {
+        if (auto sp = it->second.lock()) {
+            auto& slot = g_tls_outbound_slots[g_tls_outbound_rr++ & 3];
+            slot.ptr = self;
+            slot.wp = sp;
+            return sp;
+        }
+    }
+    return nullptr;
+}
+
+CompiledMatcher compile_ip_or_cidr(std::string_view spec, bool negate) {
+    auto slash = spec.find('/');
+    if (slash == std::string_view::npos) {
+        CompiledMatcher m;
+        m.kind = MatcherKind::IpExact;
+        m.negate = negate;
+        m.pattern = std::string(spec);
+        return m;
+    }
+
+    std::string net(spec.substr(0, slash));
+    int prefix = -1;
+    try {
+        prefix = std::stoi(std::string(spec.substr(slash + 1)));
+    } catch (...) {
+        CompiledMatcher m;
+        m.kind = MatcherKind::IpNever;
+        m.negate = negate;
+        return m;
+    }
+
+    in_addr net4{};
+    if (::inet_pton(AF_INET, net.c_str(), &net4) == 1) {
+        if (prefix < 0 || prefix > 32) {
+            CompiledMatcher m;
+            m.kind = MatcherKind::IpNever;
+            m.negate = negate;
+            return m;
+        }
+        uint32_t mask = (prefix == 0) ? 0u : ((~uint32_t(0)) << (32 - prefix));
+        CompiledMatcher m;
+        m.kind = MatcherKind::IpCidrV4;
+        m.negate = negate;
+        m.v4_mask = mask;
+        m.v4_net = ntohl(net4.s_addr) & mask;
+        return m;
+    }
+
+    in6_addr net6{};
+    if (::inet_pton(AF_INET6, net.c_str(), &net6) == 1) {
+        if (prefix < 0 || prefix > 128) {
+            CompiledMatcher m;
+            m.kind = MatcherKind::IpNever;
+            m.negate = negate;
+            return m;
+        }
+        uint8_t full_bytes = static_cast<uint8_t>(prefix / 8);
+        int rem_bits = prefix % 8;
+        uint8_t rem_mask = rem_bits > 0 ? static_cast<uint8_t>(0xFFu << (8 - rem_bits)) : 0u;
+        if (rem_bits > 0) {
+            net6.s6_addr[full_bytes] = static_cast<uint8_t>(net6.s6_addr[full_bytes] & rem_mask);
+        }
+        CompiledMatcher m;
+        m.kind = MatcherKind::IpCidrV6;
+        m.negate = negate;
+        m.v6_full_bytes = full_bytes;
+        m.v6_rem_mask = rem_mask;
+        m.v6_net = net6;
+        return m;
+    }
+
+    CompiledMatcher m;
+    m.kind = MatcherKind::IpNever;
+    m.negate = negate;
+    return m;
+}
+
+void compile_rule_line(std::string_view raw_line, std::vector<CompiledMatcher>& out) {
+    size_t start = raw_line.find_first_not_of(" \t");
+    if (start == std::string_view::npos || raw_line[start] == '#') return;
+    size_t end = raw_line.find_last_not_of(" \t\r\n");
+    std::string_view trimmed = raw_line.substr(start, end - start + 1);
+
+    if (starts_with(trimmed, "full:")) {
+        CompiledMatcher m;
+        m.kind = MatcherKind::Full;
+        m.pattern = dns_wire::normalize_host(std::string(trimmed.substr(5)));
+        out.push_back(std::move(m));
+    } else if (starts_with(trimmed, "domain:")) {
+        CompiledMatcher m;
+        m.kind = MatcherKind::Domain;
+        m.pattern = dns_wire::normalize_host(std::string(trimmed.substr(7)));
+        out.push_back(std::move(m));
+    } else if (starts_with(trimmed, "keyword:")) {
+        CompiledMatcher m;
+        m.kind = MatcherKind::Keyword;
+        m.pattern = to_lower(std::string(trimmed.substr(8)));
+        out.push_back(std::move(m));
+    } else if (starts_with(trimmed, "regexp:")) {
+        try {
+            auto re = std::make_shared<const std::regex>(
+                std::string(trimmed.substr(7)),
+                std::regex::ECMAScript | std::regex::icase | std::regex::optimize);
+            CompiledMatcher m;
+            m.kind = MatcherKind::Regexp;
+            m.regex = std::move(re);
+            out.push_back(std::move(m));
+        } catch (...) {
+            // Malformed regex never matches.
+        }
+    } else if (starts_with(trimmed, "geosite:")) {
+        std::string cat = to_lower(std::string(trimmed.substr(8)));
+        CompiledMatcher m;
+        if (cat == "private" || cat == "localhost") {
+            m.kind = MatcherKind::GeositePrivate;
+        } else if (cat == "cn") {
+            m.kind = MatcherKind::GeositeCn;
+        } else {
+            m.kind = MatcherKind::GeositeGeneric;
+            m.pattern = std::move(cat);
+        }
+        out.push_back(std::move(m));
+    } else if (starts_with(trimmed, "geoip:") || starts_with(trimmed, "ip:")) {
+        std::string_view spec = trimmed.substr(starts_with(trimmed, "geoip:") ? 6 : 3);
+        bool negate = false;
+        if (!spec.empty() && spec.front() == '!') {
+            negate = true;
+            spec.remove_prefix(1);
+        }
+        std::string lower_spec = to_lower(std::string(spec));
+        if (lower_spec == "private") {
+            CompiledMatcher m;
+            m.kind = MatcherKind::IpPrivate;
+            m.negate = negate;
+            out.push_back(std::move(m));
+        } else {
+            out.push_back(compile_ip_or_cidr(spec, negate));
+        }
+    } else if (auto slash = trimmed.find('/');
+               slash != std::string_view::npos &&
+               dns_wire::ip_literal_family(std::string(trimmed.substr(0, slash))) != 0) {
+        out.push_back(compile_ip_or_cidr(trimmed, /*negate=*/false));
+    } else {
+        CompiledMatcher m;
+        m.kind = MatcherKind::Domain;
+        m.pattern = dns_wire::normalize_host(std::string(trimmed));
+        out.push_back(std::move(m));
+    }
+}
+
+std::shared_ptr<const std::vector<CompiledRule>> compile_rules_vector(
+    const std::vector<Rule>& rules) {
+    auto out = std::make_shared<std::vector<CompiledRule>>();
+    out->reserve(rules.size());
+    for (const auto& r : rules) {
+        CompiledRule cr;
+        cr.choice = r.choice;
+        cr.landing_name = r.landing_name;
+        cr.matchers.reserve(r.lines.size());
+        for (const auto& line : r.lines) {
+            compile_rule_line(line, cr.matchers);
+        }
+        if (!cr.matchers.empty()) {
+            out->push_back(std::move(cr));
+        }
+    }
+    return out;
+}
+
+uint64_t hash_rules(const std::vector<Rule>& rules) noexcept {
+    constexpr uint64_t kFnvOffset = 14695981039346656037ull;
+    constexpr uint64_t kFnvPrime = 1099511628211ull;
+    uint64_t h = kFnvOffset;
+    auto mix_byte = [&](uint8_t b) {
+        h ^= b;
+        h *= kFnvPrime;
+    };
+    auto mix_sv = [&](std::string_view sv) {
+        for (unsigned char c : sv) mix_byte(c);
+        mix_byte(0xFF);
+    };
+    for (const auto& r : rules) {
+        mix_byte(static_cast<uint8_t>(r.choice));
+        if (r.landing_name.has_value()) {
+            mix_byte(1);
+            mix_sv(*r.landing_name);
+        } else {
+            mix_byte(0);
+        }
+        for (const auto& line : r.lines) {
+            mix_sv(line);
+        }
+        mix_byte(0xFE);
+    }
+    return h;
+}
+
+bool rules_equal(const std::vector<Rule>& a, const std::vector<Rule>& b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].choice != b[i].choice || a[i].landing_name != b[i].landing_name ||
+            a[i].lines != b[i].lines) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct TlsAdhocRuleSlot {
+    uint64_t hash{0};
+    std::shared_ptr<const AdhocCompiledEntry> entry;
+};
+thread_local std::array<TlsAdhocRuleSlot, 4> g_tls_adhoc_rules;
+thread_local size_t g_tls_adhoc_rr = 0;
+
+std::shared_ptr<const std::vector<CompiledRule>> get_or_compile_adhoc_rules(
+    OutboundCompiledTable* tbl, const std::vector<Rule>& rules) {
+    static const auto kEmptyCompiled = std::make_shared<const std::vector<CompiledRule>>();
+    if (rules.empty()) return kEmptyCompiled;
+
+    uint64_t h = hash_rules(rules);
+    for (const auto& slot : g_tls_adhoc_rules) {
+        if (slot.hash == h && slot.entry && rules_equal(slot.entry->raw_rules, rules)) {
+            return slot.entry->compiled;
+        }
+    }
+
+    if (tbl != nullptr) {
+        std::shared_lock<std::shared_mutex> rlock(tbl->rw);
+        auto range = tbl->adhoc_cache.equal_range(h);
+        for (auto it = range.first; it != range.second; ++it) {
+            if (rules_equal(it->second->raw_rules, rules)) {
+                auto& slot = g_tls_adhoc_rules[g_tls_adhoc_rr++ & 3];
+                slot.hash = h;
+                slot.entry = it->second;
+                return it->second->compiled;
+            }
+        }
+    }
+
+    auto entry = std::make_shared<AdhocCompiledEntry>();
+    entry->raw_rules = rules;
+    entry->compiled = compile_rules_vector(rules);
+
+    if (tbl != nullptr) {
+        std::unique_lock<std::shared_mutex> wlock(tbl->rw);
+        auto range = tbl->adhoc_cache.equal_range(h);
+        for (auto it = range.first; it != range.second; ++it) {
+            if (rules_equal(it->second->raw_rules, rules)) {
+                auto& slot = g_tls_adhoc_rules[g_tls_adhoc_rr++ & 3];
+                slot.hash = h;
+                slot.entry = it->second;
+                return it->second->compiled;
+            }
+        }
+        if (tbl->adhoc_cache.size() >= 256) {
+            tbl->adhoc_cache.clear();
+        }
+        tbl->adhoc_cache.emplace(h, entry);
+    }
+
+    auto& slot = g_tls_adhoc_rules[g_tls_adhoc_rr++ & 3];
+    slot.hash = h;
+    slot.entry = entry;
+    return entry->compiled;
+}
+
+// Inline stack storage for parsed binary destination IPs (zero heap allocations
+// for up to 4 IPv4 and 4 IPv6 resolved addresses per flow).
+struct ParsedDestinationIps {
+    std::array<uint32_t, 4> v4_inline{};
+    size_t v4_count{0};
+    std::vector<uint32_t> v4_extra;
+
+    std::array<in6_addr, 4> v6_inline{};
+    size_t v6_count{0};
+    std::vector<in6_addr> v6_extra;
+
+    bool has_any_raw{false};
+
+    void add_v4(uint32_t h) {
+        if (v4_count < v4_inline.size()) {
+            v4_inline[v4_count++] = h;
+        } else {
+            v4_extra.push_back(h);
+            ++v4_count;
+        }
+    }
+
+    void add_v6(const in6_addr& a6) {
+        if (v6_count < v6_inline.size()) {
+            v6_inline[v6_count++] = a6;
+        } else {
+            v6_extra.push_back(a6);
+            ++v6_count;
+        }
+    }
+
+    template <typename Fn>
+    bool any_v4(Fn&& fn) const {
+        size_t inline_n = std::min(v4_count, v4_inline.size());
+        for (size_t i = 0; i < inline_n; ++i) {
+            if (fn(v4_inline[i])) return true;
+        }
+        for (uint32_t h : v4_extra) {
+            if (fn(h)) return true;
+        }
+        return false;
+    }
+
+    template <typename Fn>
+    bool any_v6(Fn&& fn) const {
+        size_t inline_n = std::min(v6_count, v6_inline.size());
+        for (size_t i = 0; i < inline_n; ++i) {
+            if (fn(v6_inline[i])) return true;
+        }
+        for (const auto& a6 : v6_extra) {
+            if (fn(a6)) return true;
+        }
+        return false;
+    }
+};
+
+Exit evaluate_compiled_rules(const std::optional<std::string>& rule_host,
+                             const std::vector<CompiledRule>& rules,
+                             OutboundChoice node_default,
+                             const Destination& destination,
+                             const DnsResolver& resolver,
+                             std::optional<ResolvedAddresses>& resolved_cache,
+                             std::optional<std::string>& landing_name) {
+    auto ensure_ips = [&]() -> const ResolvedAddresses& {
+        if (!resolved_cache.has_value()) {
+            resolved_cache = resolver.resolve(destination.host);
+        }
+        return *resolved_cache;
+    };
+
+    auto apply_choice = [&](OutboundChoice choice,
+                            const std::optional<std::string>& lname) -> Exit {
+        switch (choice) {
+            case OutboundChoice::Default: {
+                const auto& res = ensure_ips();
+                if (!res.v4.empty()) return Exit::NativeV4;
+                if (!res.v6.empty()) return Exit::NativeV6;
+                return Exit::NativeV4;
+            }
+            case OutboundChoice::NativeV4: return Exit::NativeV4;
+            case OutboundChoice::NativeV6: return Exit::NativeV6;
+            case OutboundChoice::WarpV4: return Exit::WarpV4;
+            case OutboundChoice::WarpV6: return Exit::WarpV6;
+            case OutboundChoice::Landing:
+                landing_name = lname;
+                return Exit::Landing;
+        }
+        return Exit::NativeV4;
+    };
+
+    if (rules.empty()) {
+        return apply_choice(node_default, std::nullopt);
+    }
+
+    const std::string& host = rule_host ? *rule_host : destination.host;
+    // Stack-normalize hostname for <= 256-char hosts (zero heap allocation).
+    char lower_buf[256];
+    std::string lower_heap;
+    std::string_view host_trimmed(host);
+    while (!host_trimmed.empty() && host_trimmed.back() == '.') {
+        host_trimmed.remove_suffix(1);
+    }
+    std::string_view lower_host;
+    if (host_trimmed.size() <= sizeof(lower_buf)) {
+        for (size_t i = 0; i < host_trimmed.size(); ++i) {
+            lower_buf[i] =
+                static_cast<char>(std::tolower(static_cast<unsigned char>(host_trimmed[i])));
+        }
+        lower_host = std::string_view(lower_buf, host_trimmed.size());
+    } else {
+        lower_heap.assign(host_trimmed.data(), host_trimmed.size());
+        for (char& c : lower_heap) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        lower_host = lower_heap;
+    }
+
+    std::optional<ParsedDestinationIps> parsed_ips;
+    auto ensure_parsed_ips = [&]() -> const ParsedDestinationIps& {
+        if (!parsed_ips.has_value()) {
+            const ResolvedAddresses& res = ensure_ips();
+            ParsedDestinationIps p;
+            p.has_any_raw = !res.empty();
+            for (const auto& ip : res.v4) {
+                in_addr a4{};
+                if (::inet_pton(AF_INET, ip.c_str(), &a4) == 1) {
+                    p.add_v4(ntohl(a4.s_addr));
+                }
+            }
+            for (const auto& ip : res.v6) {
+                in6_addr a6{};
+                if (::inet_pton(AF_INET6, ip.c_str(), &a6) == 1) {
+                    p.add_v6(a6);
+                }
+            }
+            parsed_ips.emplace(std::move(p));
+        }
+        return *parsed_ips;
+    };
+
+    for (const auto& rule : rules) {
+        for (const auto& m : rule.matchers) {
+            bool hit = false;
+            switch (m.kind) {
+                case MatcherKind::Full:
+                    hit = (lower_host == m.pattern);
+                    break;
+                case MatcherKind::Domain:
+                    hit = domain_suffix_hit_sv(lower_host, m.pattern);
+                    break;
+                case MatcherKind::Keyword:
+                    hit = (lower_host.find(m.pattern) != std::string_view::npos);
+                    break;
+                case MatcherKind::Regexp:
+                    hit = m.regex && std::regex_search(host.begin(), host.end(), *m.regex);
+                    break;
+                case MatcherKind::GeositePrivate:
+                    hit = (lower_host == "localhost" ||
+                           domain_suffix_hit_sv(lower_host, "local") ||
+                           domain_suffix_hit_sv(lower_host, "lan"));
+                    break;
+                case MatcherKind::GeositeCn:
+                    hit = domain_suffix_hit_sv(lower_host, "cn") ||
+                          domain_suffix_hit_sv(lower_host, "baidu.com") ||
+                          domain_suffix_hit_sv(lower_host, "qq.com") ||
+                          domain_suffix_hit_sv(lower_host, "bilibili.com");
+                    break;
+                case MatcherKind::GeositeGeneric:
+                    hit = domain_suffix_hit_sv(lower_host, m.pattern) ||
+                          (lower_host.find(m.pattern) != std::string_view::npos);
+                    break;
+                case MatcherKind::IpPrivate: {
+                    const auto& pips = ensure_parsed_ips();
+                    bool any_ip = pips.any_v4(is_private_v4) || pips.any_v6(is_private_v6);
+                    hit = m.negate ? (pips.has_any_raw && !any_ip) : any_ip;
+                    break;
+                }
+                case MatcherKind::IpCidrV4: {
+                    const auto& pips = ensure_parsed_ips();
+                    bool any_ip =
+                        pips.any_v4([&](uint32_t ip4) { return (ip4 & m.v4_mask) == m.v4_net; });
+                    hit = m.negate ? (pips.has_any_raw && !any_ip) : any_ip;
+                    break;
+                }
+                case MatcherKind::IpCidrV6: {
+                    const auto& pips = ensure_parsed_ips();
+                    bool any_ip = pips.any_v6([&](const in6_addr& ip6) {
+                        if (m.v6_full_bytes > 0 &&
+                            std::memcmp(ip6.s6_addr, m.v6_net.s6_addr, m.v6_full_bytes) != 0) {
+                            return false;
+                        }
+                        if (m.v6_rem_mask != 0 &&
+                            (ip6.s6_addr[m.v6_full_bytes] & m.v6_rem_mask) !=
+                                m.v6_net.s6_addr[m.v6_full_bytes]) {
+                            return false;
+                        }
+                        return true;
+                    });
+                    hit = m.negate ? (pips.has_any_raw && !any_ip) : any_ip;
+                    break;
+                }
+                case MatcherKind::IpExact: {
+                    const auto& pips = ensure_parsed_ips();
+                    const auto& res = ensure_ips();
+                    bool any_ip = false;
+                    for (const auto& ip : res.v4) {
+                        if (ip == m.pattern) {
+                            any_ip = true;
+                            break;
+                        }
+                    }
+                    if (!any_ip) {
+                        for (const auto& ip : res.v6) {
+                            if (ip == m.pattern) {
+                                any_ip = true;
+                                break;
+                            }
+                        }
+                    }
+                    hit = m.negate ? (pips.has_any_raw && !any_ip) : any_ip;
+                    break;
+                }
+                case MatcherKind::IpNever: {
+                    const auto& pips = ensure_parsed_ips();
+                    hit = (m.negate && pips.has_any_raw);
+                    break;
+                }
+            }
+            if (hit) {
+                return apply_choice(rule.choice, rule.landing_name);
+            }
+        }
+    }
+
+    return apply_choice(node_default, std::nullopt);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- Stats ----
 
 std::shared_ptr<std::atomic<uint64_t>> Stats::counter_handle(const std::string& name) {
+    auto tbl = lookup_fast_stats_cached(this);
+    if (tbl) {
+        std::shared_lock<std::shared_mutex> rlock(tbl->rw);
+        auto it = tbl->by_name.find(std::string_view(name));
+        if (it != tbl->by_name.end()) {
+            return it->second;
+        }
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!tbl) {
+        tbl = lookup_fast_stats_cached(this);
+    }
+    if (!tbl) {
+        const Stats* self_key = this;
+        tbl = std::shared_ptr<StatsFastTable>(
+            new StatsFastTable(), [self_key](StatsFastTable* raw) {
+                {
+                    std::unique_lock<std::shared_mutex> wlock(g_stats_reg_mu);
+                    auto it = g_stats_reg.find(self_key);
+                    if (it != g_stats_reg.end() && it->second.expired()) {
+                        g_stats_reg.erase(it);
+                    }
+                }
+                delete raw;
+            });
+        tbl->id = g_next_stats_table_id.fetch_add(1, std::memory_order_relaxed);
+        for (const auto& [k, v] : counts_) {
+            if (k != kStatsMetaKey && v) {
+                tbl->by_name.emplace(k, v);
+            }
+        }
+        counts_[std::string(kStatsMetaKey)] =
+            std::shared_ptr<std::atomic<uint64_t>>(tbl, &tbl->dummy_zero);
+        {
+            std::unique_lock<std::shared_mutex> wlock(g_stats_reg_mu);
+            g_stats_reg[self_key] = tbl;
+        }
+        remember_fast_stats_tls(this, tbl);
+    }
+
+    std::unique_lock<std::shared_mutex> wlock(tbl->rw);
     auto& slot = counts_[name];
     if (!slot) slot = std::make_shared<std::atomic<uint64_t>>(0);
+    tbl->by_name[name] = slot;
     return slot;
 }
 
@@ -274,6 +1197,12 @@ void Stats::add(const std::string& name, uint64_t bytes) {
 }
 
 uint64_t Stats::get(const std::string& name) const {
+    if (name == kStatsMetaKey) return 0;
+    if (auto tbl = lookup_fast_stats_cached(this)) {
+        std::shared_lock<std::shared_mutex> rlock(tbl->rw);
+        auto it = tbl->by_name.find(std::string_view(name));
+        return it == tbl->by_name.end() ? 0 : it->second->load(std::memory_order_relaxed);
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = counts_.find(name);
     return it == counts_.end() ? 0 : it->second->load(std::memory_order_relaxed);
@@ -283,6 +1212,7 @@ std::map<std::string, uint64_t> Stats::snapshot(const std::string& pattern) cons
     std::lock_guard<std::mutex> lock(mutex_);
     std::map<std::string, uint64_t> out;
     for (const auto& [name, val] : counts_) {
+        if (name == kStatsMetaKey) continue;
         if (!pattern.empty() && name.find(pattern) == std::string::npos) continue;
         out[name] = val->load(std::memory_order_relaxed);
     }
@@ -291,19 +1221,84 @@ std::map<std::string, uint64_t> Stats::snapshot(const std::string& pattern) cons
 
 TrafficCounters Stats::bind(const std::string& user, const std::string& node,
                             const std::string& exit_name) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto counter = [&](const std::string& name) {
-        auto& slot = counts_[name];
-        if (!slot) slot = std::make_shared<std::atomic<uint64_t>>(0);
-        return slot;
-    };
+    auto tbl = lookup_fast_stats_cached(this);
+    if (tbl) {
+        // 1. Thread-local lock-free, allocation-free MRU lookup.
+        for (size_t step = 0; step < g_tls_stats_binds.size(); ++step) {
+            size_t idx = (g_tls_stats_bind_last + step) & (g_tls_stats_binds.size() - 1);
+            const auto& entry = g_tls_stats_binds[idx];
+            if (entry.table_id == tbl->id && entry.user == user && entry.node == node &&
+                entry.exit_name == exit_name && !entry.wp.expired()) {
+                g_tls_stats_bind_last = idx;
+                return entry.counters;
+            }
+        }
+
+        // 2. Shared reader lock with stack-formatted string_view keys (zero heap allocations).
+        StackCounterKey k_u_up("user>>>", user, ">>>traffic>>>uplink");
+        StackCounterKey k_n_up("inbound>>>", node, ">>>traffic>>>uplink");
+        StackCounterKey k_o_up("outbound>>>", exit_name, ">>>traffic>>>uplink");
+        StackCounterKey k_u_dn("user>>>", user, ">>>traffic>>>downlink");
+        StackCounterKey k_n_dn("inbound>>>", node, ">>>traffic>>>downlink");
+        StackCounterKey k_o_dn("outbound>>>", exit_name, ">>>traffic>>>downlink");
+
+        bool all_found = false;
+        TrafficCounters counters;
+        {
+            std::shared_lock<std::shared_mutex> rlock(tbl->rw);
+            auto i0 = tbl->by_name.find(k_u_up.view);
+            auto i1 = tbl->by_name.find(k_n_up.view);
+            auto i2 = tbl->by_name.find(k_o_up.view);
+            auto i3 = tbl->by_name.find(k_u_dn.view);
+            auto i4 = tbl->by_name.find(k_n_dn.view);
+            auto i5 = tbl->by_name.find(k_o_dn.view);
+            if (i0 != tbl->by_name.end() && i1 != tbl->by_name.end() &&
+                i2 != tbl->by_name.end() && i3 != tbl->by_name.end() &&
+                i4 != tbl->by_name.end() && i5 != tbl->by_name.end()) {
+                counters.uplink[0] = i0->second;
+                counters.uplink[1] = i1->second;
+                counters.uplink[2] = i2->second;
+                counters.downlink[0] = i3->second;
+                counters.downlink[1] = i4->second;
+                counters.downlink[2] = i5->second;
+                all_found = true;
+            }
+        }
+        if (all_found) {
+            size_t slot_idx = g_tls_stats_bind_rr++ & (g_tls_stats_binds.size() - 1);
+            auto& slot = g_tls_stats_binds[slot_idx];
+            slot.table_id = tbl->id;
+            slot.wp = tbl;
+            slot.user = user;
+            slot.node = node;
+            slot.exit_name = exit_name;
+            slot.counters = counters;
+            g_tls_stats_bind_last = slot_idx;
+            return counters;
+        }
+    }
+
+    // 3. Cold miss: populate via counter_handle and seed thread-local bind cache.
     TrafficCounters counters;
-    counters.uplink[0] = counter("user>>>" + user + ">>>traffic>>>uplink");
-    counters.uplink[1] = counter("inbound>>>" + node + ">>>traffic>>>uplink");
-    counters.uplink[2] = counter("outbound>>>" + exit_name + ">>>traffic>>>uplink");
-    counters.downlink[0] = counter("user>>>" + user + ">>>traffic>>>downlink");
-    counters.downlink[1] = counter("inbound>>>" + node + ">>>traffic>>>downlink");
-    counters.downlink[2] = counter("outbound>>>" + exit_name + ">>>traffic>>>downlink");
+    counters.uplink[0] = counter_handle("user>>>" + user + ">>>traffic>>>uplink");
+    counters.uplink[1] = counter_handle("inbound>>>" + node + ">>>traffic>>>uplink");
+    counters.uplink[2] = counter_handle("outbound>>>" + exit_name + ">>>traffic>>>uplink");
+    counters.downlink[0] = counter_handle("user>>>" + user + ">>>traffic>>>downlink");
+    counters.downlink[1] = counter_handle("inbound>>>" + node + ">>>traffic>>>downlink");
+    counters.downlink[2] = counter_handle("outbound>>>" + exit_name + ">>>traffic>>>downlink");
+
+    if (!tbl) tbl = lookup_fast_stats_cached(this);
+    if (tbl) {
+        size_t slot_idx = g_tls_stats_bind_rr++ & (g_tls_stats_binds.size() - 1);
+        auto& slot = g_tls_stats_binds[slot_idx];
+        slot.table_id = tbl->id;
+        slot.wp = tbl;
+        slot.user = user;
+        slot.node = node;
+        slot.exit_name = exit_name;
+        slot.counters = counters;
+        g_tls_stats_bind_last = slot_idx;
+    }
     return counters;
 }
 
@@ -311,16 +1306,49 @@ TrafficCounters Stats::bind(const std::string& user, const std::string& node,
 
 Outbound::Outbound() : dns_(std::make_shared<DnsResolver>()) {
     attach_dns_hook(dns_);
+
+    const Outbound* self_key = this;
+    auto tbl = std::shared_ptr<OutboundCompiledTable>(
+        new OutboundCompiledTable(), [self_key](OutboundCompiledTable* raw) {
+            {
+                std::unique_lock<std::shared_mutex> wlock(g_outbound_reg_mu);
+                auto it = g_outbound_reg.find(self_key);
+                if (it != g_outbound_reg.end() && it->second.expired()) {
+                    g_outbound_reg.erase(it);
+                }
+            }
+            delete raw;
+        });
+    tbl->id = g_next_outbound_table_id.fetch_add(1, std::memory_order_relaxed);
+    tbl->default_dns = dns_;
+
+    NodeRoute sentinel;
+    sentinel.dns = std::shared_ptr<DnsResolver>(tbl, static_cast<DnsResolver*>(nullptr));
+    node_routes_[std::string(kInternalRouteKey)] = std::move(sentinel);
+    {
+        std::unique_lock<std::shared_mutex> wlock(g_outbound_reg_mu);
+        g_outbound_reg[self_key] = tbl;
+    }
 }
 
 void Outbound::set_dns(std::shared_ptr<DnsResolver> resolver) {
     if (!resolver) resolver = std::make_shared<DnsResolver>();
     attach_dns_hook(resolver);
-    std::lock_guard<std::mutex> lock(dns_mutex_);
-    dns_ = std::move(resolver);
+    {
+        std::lock_guard<std::mutex> lock(dns_mutex_);
+        dns_ = resolver;
+    }
+    if (auto tbl = lookup_outbound_table(this)) {
+        std::unique_lock<std::shared_mutex> wlock(tbl->rw);
+        tbl->default_dns = std::move(resolver);
+    }
 }
 
 std::shared_ptr<DnsResolver> Outbound::dns() const {
+    if (auto tbl = lookup_outbound_table(this)) {
+        std::shared_lock<std::shared_mutex> rlock(tbl->rw);
+        if (tbl->default_dns) return tbl->default_dns;
+    }
     std::lock_guard<std::mutex> lock(dns_mutex_);
     return dns_;
 }
@@ -417,12 +1445,28 @@ std::optional<std::vector<uint8_t>> Outbound::exchange_dns_upstream(
 // ------------------------------------------------------------ node route ---
 
 void Outbound::set_node_route(const std::string& node_tag, NodeRoute route) {
+    if (node_tag == kInternalRouteKey) return;
     if (route.dns) attach_dns_hook(route.dns);
-    std::lock_guard<std::mutex> lock(route_mutex_);
-    node_routes_[node_tag] = std::move(route);
+
+    auto compiled = std::make_shared<CompiledNodeRoute>();
+    compiled->rules = compile_rules_vector(route.rules);
+    compiled->default_choice = route.default_choice;
+    compiled->landing_policy = route.landing_policy;
+    compiled->sniff = route.sniff;
+    compiled->dns = route.dns;
+
+    {
+        std::lock_guard<std::mutex> lock(route_mutex_);
+        node_routes_[node_tag] = std::move(route);
+    }
+    if (auto tbl = lookup_outbound_table(this)) {
+        std::unique_lock<std::shared_mutex> wlock(tbl->rw);
+        tbl->nodes[node_tag] = std::move(compiled);
+    }
 }
 
 std::optional<NodeRoute> Outbound::get_node_route(const std::string& node_tag) const {
+    if (node_tag == kInternalRouteKey) return std::nullopt;
     std::lock_guard<std::mutex> lock(route_mutex_);
     auto it = node_routes_.find(node_tag);
     if (it == node_routes_.end()) return std::nullopt;
@@ -480,27 +1524,102 @@ std::optional<LandingSelection> Outbound::resolve_landing(
 // ------------------------------------------------------------- dispatch ----
 
 bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
-    if (auto route = get_node_route(flow.node)) {
-        auto resolver = route->dns ? route->dns : dns();
-        return dispatch_with_dns(std::move(flow), route->rules, route->default_choice, stats,
-                                 route->landing_policy, route->sniff, resolver);
+    static const std::vector<Rule> kNoRules;
+    if (auto tbl = lookup_outbound_table(this)) {
+        std::shared_ptr<const CompiledNodeRoute> croute;
+        std::shared_ptr<DnsResolver> default_resolver;
+        {
+            std::shared_lock<std::shared_mutex> rlock(tbl->rw);
+            auto it = tbl->nodes.find(std::string_view(flow.node));
+            if (it != tbl->nodes.end()) {
+                croute = it->second;
+            }
+            default_resolver = tbl->default_dns;
+        }
+        if (croute) {
+            const auto& resolver = croute->dns ? croute->dns : default_resolver;
+            // Fast path passes empty raw `rules` sentinel; dispatch_with_dns looks up `croute`
+            // only if needed, or we dispatch directly using pre-compiled rules below.
+            const DnsResolver& active_dns = resolver ? *resolver : *dns();
+            if (auto restored = active_dns.restore_fake_ip(flow.destination.host)) {
+                flow.destination.host = *restored;
+            }
+            std::optional<std::string> rule_host;
+            if (croute->sniff && croute->rules && !croute->rules->empty() &&
+                flow.destination.transport == Transport::Tcp &&
+                dns_wire::ip_literal_family(flow.destination.host) != 0) {
+                std::vector<uint8_t> peek(2048);
+                size_t got = 0;
+                try {
+                    got = flow.stream->read(peek.data(), peek.size());
+                } catch (...) {
+                    flow.stream->report_connect(false);
+                    return false;
+                }
+                if (got > 0) {
+                    peek.resize(got);
+                    rule_host = sniff_hostname(peek.data(), peek.size());
+                    flow.stream = std::make_shared<PrebufferedStream>(std::move(flow.stream),
+                                                                      std::move(peek));
+                }
+            }
+
+            static const std::vector<CompiledRule> kEmptyCompiled;
+            const auto& compiled_rules = croute->rules ? *croute->rules : kEmptyCompiled;
+            std::optional<ResolvedAddresses> resolved_cache;
+            std::optional<std::string> landing_name;
+            Exit exit = evaluate_compiled_rules(rule_host, compiled_rules, croute->default_choice,
+                                                flow.destination, active_dns, resolved_cache,
+                                                landing_name);
+
+            if (exit == Exit::Landing && g_in_landing_dial) {
+                flow.stream->report_connect(false);
+                return false;
+            }
+            std::optional<std::string> requested = landing_name;
+            if (!requested.has_value() && exit == Exit::Landing) {
+                requested = croute->landing_policy;
+            }
+            std::optional<LandingSelection> selection;
+            if (exit == Exit::Landing) {
+                selection = resolve_landing(requested);
+                if (!selection.has_value()) {
+                    flow.stream->report_connect(false);
+                    return false;
+                }
+            }
+
+            std::string tag = exit_tag(exit);
+            TrafficCounters counters = stats.bind(flow.user, flow.node, tag);
+            switch (exit) {
+                case Exit::NativeV4:
+                case Exit::NativeV6:
+                    return dial_native(flow.destination, flow, exit, counters, active_dns,
+                                       resolved_cache);
+                case Exit::WarpV4:
+                case Exit::WarpV6:
+                    flow.stream->report_connect(false);
+                    return false;
+                case Exit::Landing:
+                    return dial_landing(*selection, flow, counters, stats, flow.destination);
+            }
+            return false;
+        }
+        return dispatch_with_dns(std::move(flow), kNoRules, OutboundChoice::Default, stats,
+                                 std::nullopt, false, default_resolver ? default_resolver : dns());
     }
-    return dispatch_with_dns(std::move(flow), {}, OutboundChoice::Default, stats, std::nullopt,
-                             false, dns());
+    return dispatch_with_dns(std::move(flow), kNoRules, OutboundChoice::Default, stats,
+                             std::nullopt, false, dns());
 }
 
 bool Outbound::dispatch(Handoff flow, const std::vector<Rule>& rules,
                         OutboundChoice node_default, Stats& stats,
                         const std::optional<std::string>& node_landing_policy) {
     // When an inbound passes unconfigured placeholder defaults, automatically
-    // apply any registered NodeRoute for `flow.node`.
+    // apply any registered NodeRoute for `flow.node` via the compiled fast path.
     if (rules.empty() && node_default == OutboundChoice::Default &&
         !node_landing_policy.has_value()) {
-        if (auto route = get_node_route(flow.node)) {
-            auto resolver = route->dns ? route->dns : dns();
-            return dispatch_with_dns(std::move(flow), route->rules, route->default_choice, stats,
-                                     route->landing_policy, route->sniff, resolver);
-        }
+        return dispatch_node(std::move(flow), stats);
     }
     return dispatch_with_dns(std::move(flow), rules, node_default, stats, node_landing_policy,
                              false, dns());
@@ -590,108 +1709,10 @@ Exit Outbound::choose_exit(const std::optional<std::string>& rule_host,
                            const Destination& destination, const DnsResolver& resolver,
                            std::optional<ResolvedAddresses>& resolved_cache,
                            std::optional<std::string>& landing_name) const {
-    std::string host = rule_host ? *rule_host : destination.host;
-    std::string lower_host = dns_wire::normalize_host(host);
-
-    auto ensure_ips = [&]() -> const ResolvedAddresses& {
-        if (!resolved_cache.has_value()) {
-            resolved_cache = resolver.resolve(destination.host);
-        }
-        return *resolved_cache;
-    };
-
-    auto apply_choice = [&](OutboundChoice choice,
-                            const std::optional<std::string>& lname) -> Exit {
-        switch (choice) {
-            case OutboundChoice::Default:
-                return default_exit_for(ensure_ips()).value_or(Exit::NativeV4);
-            case OutboundChoice::NativeV4: return Exit::NativeV4;
-            case OutboundChoice::NativeV6: return Exit::NativeV6;
-            case OutboundChoice::WarpV4: return Exit::WarpV4;
-            case OutboundChoice::WarpV6: return Exit::WarpV6;
-            case OutboundChoice::Landing:
-                landing_name = lname;
-                return Exit::Landing;
-        }
-        return Exit::NativeV4;
-    };
-
-    for (const auto& rule : rules) {
-        for (const auto& line : rule.lines) {
-            size_t start = line.find_first_not_of(" \t");
-            if (start == std::string::npos || line[start] == '#') continue;
-            size_t end = line.find_last_not_of(" \t\r\n");
-            std::string trimmed = line.substr(start, end - start + 1);
-
-            bool hit = false;
-            if (trimmed.rfind("full:", 0) == 0) {
-                hit = (lower_host == dns_wire::normalize_host(trimmed.substr(5)));
-            } else if (trimmed.rfind("domain:", 0) == 0) {
-                hit = domain_suffix_hit(lower_host, dns_wire::normalize_host(trimmed.substr(7)));
-            } else if (trimmed.rfind("keyword:", 0) == 0) {
-                hit = (lower_host.find(to_lower(trimmed.substr(8))) != std::string::npos);
-            } else if (trimmed.rfind("regexp:", 0) == 0) {
-                try {
-                    std::regex re(trimmed.substr(7), std::regex::ECMAScript | std::regex::icase);
-                    hit = std::regex_search(host, re);
-                } catch (...) {
-                    hit = false;
-                }
-            } else if (trimmed.rfind("geosite:", 0) == 0) {
-                std::string cat = to_lower(trimmed.substr(8));
-                if (cat == "private" || cat == "localhost") {
-                    hit = (lower_host == "localhost" || domain_suffix_hit(lower_host, "local") ||
-                           domain_suffix_hit(lower_host, "lan"));
-                } else if (cat == "cn") {
-                    hit = domain_suffix_hit(lower_host, "cn") ||
-                          domain_suffix_hit(lower_host, "baidu.com") ||
-                          domain_suffix_hit(lower_host, "qq.com") ||
-                          domain_suffix_hit(lower_host, "bilibili.com");
-                } else {
-                    hit = domain_suffix_hit(lower_host, cat) ||
-                          (lower_host.find(cat) != std::string::npos);
-                }
-            } else if (trimmed.rfind("geoip:", 0) == 0 || trimmed.rfind("ip:", 0) == 0) {
-                std::string spec =
-                    trimmed.substr(trimmed.rfind("geoip:", 0) == 0 ? 6 : 3);
-                bool negate = false;
-                if (!spec.empty() && spec[0] == '!') {
-                    negate = true;
-                    spec.erase(0, 1);
-                }
-                std::string lower_spec = to_lower(spec);
-                const auto& ips = ensure_ips().all();
-                for (const auto& ip : ips) {
-                    bool ip_hit = false;
-                    if (lower_spec == "private") {
-                        ip_hit = is_private_ip(ip);
-                    } else {
-                        ip_hit = match_cidr(ip, spec);
-                    }
-                    if (ip_hit) {
-                        hit = true;
-                        break;
-                    }
-                }
-                if (negate && !ips.empty()) hit = !hit;
-            } else if (trimmed.find('/') != std::string::npos &&
-                       dns_wire::ip_literal_family(trimmed.substr(0, trimmed.find('/'))) != 0) {
-                for (const auto& ip : ensure_ips().all()) {
-                    if (match_cidr(ip, trimmed)) {
-                        hit = true;
-                        break;
-                    }
-                }
-            } else {
-                // Bare entry in `domain` array: matches domain and its subdomains.
-                hit = domain_suffix_hit(lower_host, dns_wire::normalize_host(trimmed));
-            }
-            if (!hit) continue;
-            return apply_choice(rule.choice, rule.landing_name);
-        }
-    }
-
-    return apply_choice(node_default, std::nullopt);
+    auto tbl = lookup_outbound_table(this);
+    auto compiled = get_or_compile_adhoc_rules(tbl.get(), rules);
+    return evaluate_compiled_rules(rule_host, *compiled, node_default, destination, resolver,
+                                   resolved_cache, landing_name);
 }
 
 bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit exit,
@@ -749,13 +1770,32 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
 
     std::atomic<bool> down_done{false};
     std::thread down([&]() {
-        uint8_t buffer[64 * 1024];
+        std::optional<RelayBuffer> down_buf;
+#ifdef __linux__
+        bool splice_disabled = false;
+#endif
         for (;;) {
-            ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+#ifdef __linux__
+            if (!splice_disabled && destination.transport == Transport::Tcp) {
+                int dst_fd = flow.stream->splice_write_fd();
+                if (dst_fd >= 0) {
+                    SpliceResult sr = splice_stream_loop(
+                        fd, dst_fd, counters.downlink, counters.endpoint_downlink, nullptr);
+                    if (sr == SpliceResult::Unsupported) {
+                        splice_disabled = true;
+                        continue;
+                    }
+                    break;
+                }
+            }
+#endif
+            if (!down_buf.has_value()) down_buf.emplace();
+            ssize_t n = ::recv(fd, down_buf->data, kRelayBufferSize, 0);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             size_t written = 0;
             try {
-                written = flow.stream->write(buffer, static_cast<size_t>(n));
+                written = flow.stream->write(down_buf->data, static_cast<size_t>(n));
             } catch (...) {
                 break;
             }
@@ -771,19 +1811,44 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
         }
     });
 
-    uint8_t buffer[64 * 1024];
+    std::optional<RelayBuffer> up_buf;
+    bool up_error = false;
+#ifdef __linux__
+    bool up_splice_disabled = false;
+#endif
     while (!down_done.load(std::memory_order_relaxed)) {
+#ifdef __linux__
+        if (!up_splice_disabled && destination.transport == Transport::Tcp) {
+            int src_fd = flow.stream->splice_read_fd();
+            if (src_fd >= 0) {
+                SpliceResult sr = splice_stream_loop(
+                    src_fd, fd, counters.uplink, counters.endpoint_uplink, &down_done);
+                if (sr == SpliceResult::Unsupported) {
+                    up_splice_disabled = true;
+                    continue;
+                }
+                if (sr == SpliceResult::Error) {
+                    up_error = true;
+                }
+                break;
+            }
+        }
+#endif
+        if (!up_buf.has_value()) up_buf.emplace();
         size_t n = 0;
         try {
-            n = flow.stream->read(buffer, sizeof(buffer));
+            n = flow.stream->read(up_buf->data, kRelayBufferSize);
         } catch (...) {
+            up_error = true;
             break;
         }
         if (n == 0) break;
         size_t sent = 0;
         while (sent < n) {
-            ssize_t w = ::send(fd, buffer + sent, n - sent, send_flags());
+            ssize_t w = ::send(fd, up_buf->data + sent, n - sent, send_flags());
+            if (w < 0 && errno == EINTR) continue;
             if (w <= 0) {
+                up_error = true;
                 down_done.store(true, std::memory_order_relaxed);
                 break;
             }
@@ -792,13 +1857,14 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
         counters.uplink[0]->fetch_add(sent, std::memory_order_relaxed);
         counters.uplink[1]->fetch_add(sent, std::memory_order_relaxed);
         counters.uplink[2]->fetch_add(sent, std::memory_order_relaxed);
+        if (up_error) break;
     }
-    if (destination.transport == Transport::Tcp) {
+    if (destination.transport == Transport::Tcp && !up_error) {
         ::shutdown(fd, SHUT_WR);
     } else {
         ::shutdown(fd, SHUT_RDWR);
+        down_done.store(true, std::memory_order_relaxed);
     }
-    down_done.store(true, std::memory_order_relaxed);
     down.join();
     ::close(fd);
     return true;
@@ -822,27 +1888,64 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
         }
         if (!remote) continue;
 
-        counters.endpoint_uplink = stats.counter_handle(
-            "outbound>>>landing>>>endpoint>>>" + endpoint->name + ">>>traffic>>>uplink");
-        counters.endpoint_downlink = stats.counter_handle(
-            "outbound>>>landing>>>endpoint>>>" + endpoint->name + ">>>traffic>>>downlink");
+        {
+            StackCounterKey ep_up("outbound>>>landing>>>endpoint>>>", endpoint->name,
+                                  ">>>traffic>>>uplink");
+            StackCounterKey ep_dn("outbound>>>landing>>>endpoint>>>", endpoint->name,
+                                  ">>>traffic>>>downlink");
+            auto tbl = lookup_fast_stats_cached(&stats);
+            bool hit = false;
+            if (tbl) {
+                std::shared_lock<std::shared_mutex> rlock(tbl->rw);
+                auto iu = tbl->by_name.find(ep_up.view);
+                auto id = tbl->by_name.find(ep_dn.view);
+                if (iu != tbl->by_name.end() && id != tbl->by_name.end()) {
+                    counters.endpoint_uplink = iu->second;
+                    counters.endpoint_downlink = id->second;
+                    hit = true;
+                }
+            }
+            if (!hit) {
+                counters.endpoint_uplink = stats.counter_handle(std::string(ep_up.view));
+                counters.endpoint_downlink = stats.counter_handle(std::string(ep_dn.view));
+            }
+        }
 
         flow.stream->report_connect(true);
 
         std::atomic<bool> down_done{false};
         std::thread down([&]() {
-            uint8_t down_buf[64 * 1024];
+            std::optional<RelayBuffer> down_buf;
+#ifdef __linux__
+            bool splice_disabled = false;
+#endif
             for (;;) {
+#ifdef __linux__
+                if (!splice_disabled && destination.transport == Transport::Tcp) {
+                    int src_fd = remote->splice_read_fd();
+                    int dst_fd = flow.stream->splice_write_fd();
+                    if (src_fd >= 0 && dst_fd >= 0) {
+                        SpliceResult sr = splice_stream_loop(
+                            src_fd, dst_fd, counters.downlink, counters.endpoint_downlink, nullptr);
+                        if (sr == SpliceResult::Unsupported) {
+                            splice_disabled = true;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+#endif
+                if (!down_buf.has_value()) down_buf.emplace();
                 size_t n = 0;
                 try {
-                    n = remote->read(down_buf, sizeof(down_buf));
+                    n = remote->read(down_buf->data, kRelayBufferSize);
                 } catch (...) {
                     break;
                 }
                 if (n == 0) break;
                 size_t written = 0;
                 try {
-                    written = flow.stream->write(down_buf, n);
+                    written = flow.stream->write(down_buf->data, n);
                 } catch (...) {
                     break;
                 }
@@ -861,11 +1964,31 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             }
         });
 
-        uint8_t up_buf[64 * 1024];
+        std::optional<RelayBuffer> up_buf;
+        bool up_error = false;
+#ifdef __linux__
+        bool up_splice_disabled = false;
+#endif
         while (!down_done.load(std::memory_order_relaxed)) {
+#ifdef __linux__
+            if (!up_splice_disabled && destination.transport == Transport::Tcp) {
+                int src_fd = flow.stream->splice_read_fd();
+                int dst_fd = remote->splice_write_fd();
+                if (src_fd >= 0 && dst_fd >= 0) {
+                    SpliceResult sr = splice_stream_loop(
+                        src_fd, dst_fd, counters.uplink, counters.endpoint_uplink, &down_done);
+                    if (sr == SpliceResult::Unsupported) {
+                        up_splice_disabled = true;
+                        continue;
+                    }
+                    break;
+                }
+            }
+#endif
+            if (!up_buf.has_value()) up_buf.emplace();
             size_t n = 0;
             try {
-                n = flow.stream->read(up_buf, sizeof(up_buf));
+                n = flow.stream->read(up_buf->data, kRelayBufferSize);
             } catch (...) {
                 break;
             }
@@ -874,12 +1997,14 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             while (sent < n) {
                 size_t w = 0;
                 try {
-                    w = remote->write(up_buf + sent, n - sent);
+                    w = remote->write(up_buf->data + sent, n - sent);
                 } catch (...) {
+                    up_error = true;
                     down_done.store(true, std::memory_order_relaxed);
                     break;
                 }
                 if (w == 0) {
+                    up_error = true;
                     down_done.store(true, std::memory_order_relaxed);
                     break;
                 }
@@ -891,11 +2016,16 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             if (counters.endpoint_uplink) {
                 counters.endpoint_uplink->fetch_add(sent, std::memory_order_relaxed);
             }
+            if (up_error) break;
         }
         if (destination.transport == Transport::Tcp) {
             remote->close_write();
+            if (up_error) {
+                down_done.store(true, std::memory_order_relaxed);
+            }
+        } else {
+            down_done.store(true, std::memory_order_relaxed);
         }
-        down_done.store(true, std::memory_order_relaxed);
         down.join();
         return true;
     }
