@@ -371,7 +371,7 @@ flowchart LR
 
 | 协议 | 权威线格式参考 | 数据面关键优化 |
 |---|---|---|
-| ss2022 / ss | Shadowsocks 2022（SIP022）与经典 AEAD（SIP004）规范 / shadowsocks-rust | 预分配帧缓冲单次 `send()`、32 KiB 预读直接解密至调用方、BLAKE3 上下文复用与 SIMD（AVX2/SSE4.1/NEON）、HKDF-SHA1 经典子密钥派生、CoW 用户快照、原地零拷贝 UDP 封装、统一 `SO_LINGER` 抗探测关流与双代滑动时间窗防重放 |
+| ss2022 / ss | Shadowsocks 2022（SIP022）与经典 AEAD（SIP004）规范 / shadowsocks-rust | 预分配帧缓冲单次 `send()`、32 KiB 预读直接解密至调用方、BLAKE3 上下文复用与 SIMD（AVX2/SSE4.1/NEON）、HKDF-SHA1 经典子密钥派生、CoW 用户快照、原地零拷贝 UDP 封装；SIP022 统一 `SO_LINGER` 关流与 60s 双代窗，经典 SS 失败静默排空抗探测、落地首包合并（含服务端先发包 50ms 兜底）、独立容量驱动 Ping-Pong Bloom TCP 防重放与 `reply_salt != request_salt` 防反射 |
 | socks5 | RFC 1928 / RFC 1929 | `InboundStream` 暴露底层 fd，Linux 下走内核 `splice()` 零拷贝管道；UDP `sendmsg` 双段 `iovec` 零拷贝封装、控制连接同源 IP 校验与可回收工作线程 |
 | vless | Xray-core（VLESS / XUDP / REALITY / Vision / XHTTP） | Vision 进入 `kCommandDirect` 后自动切换至内核 `splice()` 零拷贝直通（含跨块 TLS 状态机）；REALITY 24B 加密 TLS 1.3 Fatal Alert 与启动期目标站 Post-Handshake 探测；XHTTP H2 流/线程即时回收、`stream-one` 与未鉴权 POST 限额；XUDP `GlobalID` FullCone 保持 |
 | anytls | enfein/anytls、shadow-tls（v1/v2/v3） | `[7B 帧头 + 负载]` 合并单 TLS 记录写出、非阻塞 Mux 防队头死锁、拨号完成延后 `CmdSynAck` 与 Landing 会话池复用；ShadowTLS v3 支持 TLS 1.3 `HelloRetryRequest` 与 TLS 1.2 降级无篡改回落 |
