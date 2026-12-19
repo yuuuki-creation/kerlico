@@ -13,10 +13,8 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 
 enable_testing()
 
-file(GLOB_RECURSE KERLICO_TEST_SOURCES "${CMAKE_SOURCE_DIR}/src/*/tests/*.cpp")
-if(KERLICO_TEST_SOURCES)
-  set_source_files_properties(${KERLICO_TEST_SOURCES} PROPERTIES COMPILE_OPTIONS "-UNDEBUG")
-endif()
+string(REPLACE "-DNDEBUG" "" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+string(REPLACE "-DNDEBUG" "" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
 
 include(cmake/BuildBoringSSL.cmake)
 kerlico_build_boringssl()

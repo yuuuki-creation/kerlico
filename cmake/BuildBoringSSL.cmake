@@ -29,5 +29,6 @@ function(kerlico_build_boringssl)
         IMPORTED_LOCATION "${BORINGSSL_OUT}/libcrypto.a")
     add_library(kerlico-ssl STATIC IMPORTED)
     set_target_properties(kerlico-ssl PROPERTIES
-        IMPORTED_LOCATION "${BORINGSSL_OUT}/libssl.a")
+        IMPORTED_LOCATION "${BORINGSSL_OUT}/libssl.a"
+        INTERFACE_LINK_LIBRARIES "kerlico-crypto")
 endfunction()

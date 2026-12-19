@@ -32,5 +32,6 @@ function(kerlico_build_lsquic)
     endif()
     add_library(kerlico-quic STATIC IMPORTED)
     set_target_properties(kerlico-quic PROPERTIES
-        IMPORTED_LOCATION "${LSQ_OUT}/src/liblsquic/liblsquic.a")
+        IMPORTED_LOCATION "${LSQ_OUT}/src/liblsquic/liblsquic.a"
+        INTERFACE_LINK_LIBRARIES "kerlico-ssl;kerlico-crypto;z")
 endfunction()
