@@ -1,7 +1,9 @@
 #include "../domain.hpp"
+#include "../socket_tune.hpp"
 #include <cassert>
 #include <cstdio>
 #include <optional>
+#include <unistd.h>
 
 using namespace kerlico;
 
@@ -19,6 +21,21 @@ int main() {
 
     Destination d{"example.test", 443, Transport::Tcp};
     assert(d.host == "example.test" && d.port == 443 && d.transport == Transport::Tcp);
+
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    tune_tcp_socket(fd);
+    int nodelay = 0;
+    socklen_t len = sizeof(nodelay);
+    assert(::getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, &len) == 0 && nodelay != 0);
+#ifdef TCP_NOTSENT_LOWAT
+    int lowat = 0;
+    len = sizeof(lowat);
+    assert(::getsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, &len) == 0 &&
+           lowat == 131072);
+#endif
+    ::close(fd);
+
     std::printf("core tests ok\n");
     return 0;
 }

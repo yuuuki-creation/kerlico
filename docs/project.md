@@ -375,15 +375,15 @@ flowchart LR
 | socks5 | RFC 1928 / RFC 1929 | `InboundStream` 暴露底层 fd，Linux 下走内核 `splice()` 零拷贝管道；UDP `sendmsg` 双段 `iovec` 零拷贝封装、控制连接同源 IP 校验与可回收工作线程 |
 | vless | Xray-core（VLESS / XUDP / REALITY / Vision / XHTTP） | Vision 进入 `kCommandDirect` 后自动切换至内核 `splice()` 零拷贝直通（含跨块 TLS 状态机）；REALITY 24B 加密 TLS 1.3 Fatal Alert 与启动期目标站 Post-Handshake 探测；XHTTP H2 流/线程即时回收、`stream-one` 与未鉴权 POST 限额；XUDP `GlobalID` FullCone 保持 |
 | anytls | enfein/anytls、shadow-tls（v1/v2/v3） | `[7B 帧头 + 负载]` 合并单 TLS 记录写出、非阻塞 Mux 防队头死锁、拨号完成延后 `CmdSynAck` 与 Landing 会话池复用；ShadowTLS v3 支持 TLS 1.3 `HelloRetryRequest` 与 TLS 1.2 降级无篡改回落 |
-| mieru | enfein/mieru 官方 `docs/protocol.md` | 单 `HMAC_CTX` PBKDF2 与 2 分钟时间窗 AEAD 会话缓存、连续环形重组缓冲、TCP 段合并写出、AEAD 后双代防重放、UDP 零窗口恢复主动 ACK、自适应 RTT/RTO + 1.5x 退避与重复 ACK 快速重传、UDP 优雅关流排空全部在途数据后再发 `CloseSessionRequest`（含接收端序号感知宽限与截断报错，同步上游 `#332` / `44524e35` / `b99dde99`） |
-| hy2 | apernet/hysteria 官方协议文档 | 连续 2-span `RingBuffer`（空闲自动回收）+ `lsquic_stream_wantread` 真流控背压 + `lsquic_stream_writev` 零拷贝刷写、2 MiB/512 KiB 低驻留流控窗口、Linux `recvmmsg`/`sendmmsg` 批量收发、Salamander `-8B` MTU 适配与未知 H3 流隔离 |
+| mieru | enfein/mieru 官方 `docs/protocol.md` | 单 `HMAC_CTX` PBKDF2 与 2 分钟时间窗 AEAD 会话缓存、连续环形重组缓冲、TCP 段合并写出、AEAD 后双代防重放、UDP 零窗口恢复主动 ACK、用户态 BBR 拥塞控制与平滑 pacing（不依赖 VPS 内核，弱网丢包不砍半窗口）、自适应 RTT/RTO + 1.5x 退避与重复 ACK 快速重传、UDP 优雅关流排空全部在途数据后再发 `CloseSessionRequest`（同步上游 `#332` / `44524e35` / `b99dde99`） |
+| hy2 | apernet/hysteria 官方协议文档 | 默认启用 `lsquic` 用户态 **BBRv3**（`LSQUIC_CC_BBR3` + `Medium` 丢包档位 + pacing，支持配置 `congestion`/`lossMode`），连续 2-span `RingBuffer`（空闲自动回收）+ `lsquic_stream_wantread` 真流控背压 + `lsquic_stream_writev` 零拷贝刷写、2 MiB/512 KiB 低驻留流控窗口、Linux `recvmmsg`/`sendmmsg` 批量收发、Salamander `-8B` MTU 适配与未知 H3 流隔离 |
 | wg | RFC 8436 / WireGuard 白皮书 | 共享 `libkerlico-ipstack`（RFC 9293 零窗口持久探测、`SND.WL1/WL2`、三次握手后派发、RFC 6298 1s 初始 RTO）、`TransportKeys` 常驻缓存 `EVP_AEAD_CTX`、120s 主动 Rekey / 180s 密钥过期 / 双密钥槽 / Type 3 `CookieReply` 与 `MAC2` |
 | openvpn | OpenVPN 2.x TCP 载体与 control/data 帧格式 | 共享 `libkerlico-ipstack`、`EVP_AEAD_CTX_seal_scatter` 写入复用发送缓冲、1 小时 `key_id` 软重置无缝重协商与双槽数据密钥、控制通道 8 帧滑动重传窗口、内层 IPv4/IPv6 源地址防伪造 |
 
 核心出站与 DNS 热路径保证：
 
 1. **字节级互通**：外部任意官方客户端（`Xray`、`sing-box`、`Hysteria 2`、`shadowsocks-rust`、`mita`、`WireGuard`、`OpenVPN`）均可直连入站，且任意入站节点可按节点规则分流至第三方服务端创建的远端落地节点。
-2. **零拷贝与低内存驻留**：`Outbound` 在 Linux 上对支持直通描述符的 TCP 流启用 256 KiB 管道 `splice()` 零拷贝转发，并完整保留 TCP 半关闭（`close_write` / `SHUT_WR`）下行排空语义；采用非阻塞 10s `connect`、TCP Keepalive 与 300s 转发空闲回收，嗅探采用 200ms 有界读（不死锁 SOCKS5 IP 直连与服务端先发包协议）；用户态回退缓冲采用惰性 `thread_local` 复用。
+2. **零拷贝与低内存驻留**：`Outbound` 在 Linux 上对支持直通描述符的 TCP 流启用 256 KiB 管道 `splice()` 零拷贝转发，并完整保留 TCP 半关闭（`close_write` / `SHUT_WR`）下行排空语义；所有入站/出站 TCP 套接字通过统一 `tune_tcp_socket()` 自动启用 `TCP_NODELAY`、`TCP_CONGESTION=bbr`（Linux 有 `tcp_bbr` 即生效，无需改 sysctl，不支持静默回退）与 `TCP_NOTSENT_LOWAT=128 KiB` 抗 bufferbloat；采用非阻塞 10s `connect`、TCP Keepalive 与 300s 转发空闲回收，嗅探采用 200ms 有界读（不死锁 SOCKS5 IP 直连与服务端先发包协议）；用户态回退缓冲采用惰性 `thread_local` 复用。
 3. **无锁热路径与安全边界**：节点规则在装载时预编译为二进制 CIDR、预编译正则与小写域名视图（`std::shared_mutex` 读共享），生产服务端默认开启规则后置私网/环回 IP 防泄漏拦截；流量统计通过 `thread_local` 8 槽 MRU 缓存无锁绑定原子计数器；DNS 使用 CSPRNG 随机 TXID、完整 EDNS0 `OPT` 回应与 `SERVFAIL` 语义，FakeDNS 遵循 `hosts` 优先、LRU 淘汰与未映射假地址拦截。
 
 ## 7. 环境备忘（本机与跨平台构建）

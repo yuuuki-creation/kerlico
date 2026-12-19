@@ -1,4 +1,5 @@
 #include "api.hpp"
+#include "../core/socket_tune.hpp"
 
 #include "lshpack.h"
 
@@ -28,12 +29,7 @@ constexpr size_t kMaxStreams = 64;
 constexpr int64_t kInitialWindow = 65535;
 
 void set_socket_opts(int fd) {
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-    int nodelay = 1;
-    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    kerlico::tune_tcp_socket(fd);
 }
 
 int send_flags() {

@@ -383,6 +383,16 @@ void Server::install_landings(const ServerConfig& config, std::string& error) {
             }
             dialer = make_mieru_landing(std::move(lcfg));
         } else if (proto == "hy2" || proto == "hysteria2") {
+            auto parse_hy2_cc = [](const std::string& v) {
+                if (v == "bbr" || v == "bbr1") return Hy2Congestion::Bbr;
+                if (v == "cubic") return Hy2Congestion::Cubic;
+                return Hy2Congestion::Bbr3;
+            };
+            auto parse_hy2_loss = [](const std::string& v) {
+                if (v == "regular" || v == "low") return Hy2LossMode::Regular;
+                if (v == "high") return Hy2LossMode::High;
+                return Hy2LossMode::Medium;
+            };
             Hy2LandingConfig lcfg;
             lcfg.address = endpoint.address;
             lcfg.port = endpoint.port;
@@ -391,6 +401,8 @@ void Server::install_landings(const ServerConfig& config, std::string& error) {
             lcfg.insecure = json_bool(s, "insecure", false);
             lcfg.ca_pem = load_pem_or_file(json_str(s, "ca", "caCertificate"));
             lcfg.obfs_password = json_str(s, "obfsPassword", "obfs");
+            lcfg.congestion = parse_hy2_cc(json_str(s, "congestion", "cc"));
+            lcfg.loss_mode = parse_hy2_loss(json_str(s, "lossMode", "bbr3LossMode"));
             lcfg.dns = resolver;
             if (lcfg.password.empty()) {
                 error = "landing dial setup failed: " + endpoint.name;
@@ -674,6 +686,17 @@ bool Server::run(const std::string& config_text, std::string& error) {
 
         auto inbound = std::make_unique<Hy2Inbound>(node.tag, outbound, stats);
         if (!obfs.empty()) inbound->set_obfs_password(obfs);
+        {
+            std::string cc_str = json_str(s, "congestion", "cc");
+            std::string loss_str = json_str(s, "lossMode", "bbr3LossMode");
+            Hy2Congestion cc = Hy2Congestion::Bbr3;
+            if (cc_str == "bbr" || cc_str == "bbr1") cc = Hy2Congestion::Bbr;
+            else if (cc_str == "cubic") cc = Hy2Congestion::Cubic;
+            Hy2LossMode lm = Hy2LossMode::Medium;
+            if (loss_str == "regular" || loss_str == "low") lm = Hy2LossMode::Regular;
+            else if (loss_str == "high") lm = Hy2LossMode::High;
+            inbound->set_congestion(cc, lm);
+        }
         for (const auto& account : protocol_accounts(node)) {
             std::string pw =
                 account.password.empty() ? json_str(account.fields, "auth") : account.password;

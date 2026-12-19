@@ -1,5 +1,6 @@
 #include "openvpn.hpp"
 #include "ip_stack.hpp"
+#include "../../core/socket_tune.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
@@ -41,12 +42,7 @@ constexpr int kIdleTimeoutSec = 60;
 constexpr int kLameDuckTimeoutSec = 60;
 
 void set_nosigpipe_tcp(int fd) {
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#else
-    (void)fd;
-#endif
+    kerlico::tune_tcp_socket(fd);
 }
 
 int send_no_sig() {

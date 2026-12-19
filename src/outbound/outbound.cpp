@@ -3,6 +3,7 @@
 #endif
 
 #include "outbound.hpp"
+#include "../core/socket_tune.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -68,13 +69,8 @@ int64_t now_steady_sec() noexcept {
 }
 
 void set_socket_defaults(int fd, Transport transport) {
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
     if (transport == Transport::Tcp) {
-        int nodelay = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        tune_tcp_socket(fd);
         int keepalive = 1;
         ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
 #if defined(TCP_KEEPIDLE)
@@ -91,6 +87,11 @@ void set_socket_defaults(int fd, Transport transport) {
 #if defined(TCP_KEEPCNT)
         int keepcnt = 4;
         ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+#endif
+    } else {
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
     }
 }
